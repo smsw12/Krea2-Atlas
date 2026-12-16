@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' krea-media: data: blob:; font-src 'self' data:; connect-src 'self' krea-media:;">
+  <title>Krea2图鉴</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="scene" aria-hidden="true">
+    <span class="blob blob-a"></span>
+    <span class="blob blob-b"></span>
+    <span class="blob blob-c"></span>
+    <span class="blob blob-d"></span>
+  </div>
+
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <img src="logo.png" alt="">
+        </div>
+        <div class="brand-copy">
+          <h1>Krea2图鉴</h1>
+          <p>KREA2 ATLAS · 图片与提示词收藏</p>
+        </div>
+      </div>
+      <div class="search-box" role="search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+        <input id="searchInput" type="text" placeholder="搜索案例名称…" autocomplete="off" spellcheck="false" aria-label="搜索案例名称">
+        <button id="searchClearBtn" class="search-clear" type="button" title="清空搜索" aria-label="清空搜索" hidden>
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="topbar-actions">
+        <span class="count-pill" id="caseCount">0 个案例</span>
+        <button class="soft-btn" id="openGalleryBtn" type="button" title="打开画廊">
+          <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="8.5" cy="10" r="1.5"/><path d="M4 17l5-4 4 3 3-2 4 3"/></svg>
+          画廊
+        </button>
+        <button class="soft-btn" id="openGenBtn" type="button" title="生图">
+          <svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.9L18.7 9.7l-4.9 1.8L12 16.4l-1.8-4.9L5.3 9.7l4.9-1.8L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/></svg>
+          生图
+        </button>
+      </div>
+    </header>
+
+    <main class="home">
+      <section class="showcase" aria-label="案例列表">
+        <div class="showcase-head">
+          <div>
+            <span class="eyebrow">COLLECTION</span>
+            <h2>我的图鉴</h2>
+          </div>
+          <p class="showcase-hint">点击封面查看详情 · 点击加号添加新案例</p>
+        </div>
+        <div class="rail-viewport" id="railViewport">
+          <div class="rail" id="rail"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footbar">
+      <span class="foot-dot"></span>
+      <span class="foot-text" id="dataPath">所有内容仅保存在本机</span>
+    </footer>
+  </div>
+
+  <!-- 案例详情 -->
+  <div class="overlay" id="detailOverlay" role="dialog" aria-modal="true" aria-label="案例详情">
+    <section class="detail-panel glass">
+      <header class="detail-bar">
+        <button class="icon-btn" id="detailBackBtn" type="button" title="返回列表" aria-label="返回列表">
+          <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div class="title-wrap">
+          <label class="sr-only" for="titleInput">案例名称</label>
+          <input id="titleInput" class="title-input" type="text" maxlength="60" placeholder="给这个案例起个名字…" autocomplete="off" spellcheck="false">
+          <span class="state-chip" id="dirtyState">已保存</span>
+        </div>
+        <div class="bar-actions">
+          <button class="ghost-btn danger" id="deleteCaseBtn" type="button">删除案例</button>
+          <button class="primary-btn" id="saveCaseBtn" type="button">
+            <svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z"/><path d="M8 4v6h8V4"/><path d="M8 20v-6h8v6"/></svg>
+            保存
+          </button>
+        </div>
+      </header>
+
+      <div class="detail-body" id="detailBody">
+        <section class="part" id="partCover">
+          <header class="part-head">
+            <div class="part-title"><span class="idx">01</span><h2>封面</h2></div>
+            <p>优先从画廊选择图片，拖动取景框截取方形封面（建议以人脸为主体）</p>
+          </header>
+          <div class="cover-editor">
+            <button class="cover-slot" id="coverSlot" type="button" title="点击选择封面图片">
+              <img id="coverPreview" alt="封面预览" draggable="false">
+              <span class="cover-empty" id="coverEmpty">
+                <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                <small>选择封面</small>
+              </span>
+              <span class="cover-hover">
+                <svg viewBox="0 0 24 24"><path d="M4 20h4l11-11-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg>
+                <span id="coverHoverText">更换封面</span>
+              </span>
+            </button>
+            <div class="cover-info">
+              <div class="cover-info-card">
+                <span class="mini-label">封面提示</span>
+                <p>封面会按 <b>1 : 1</b> 裁成方形，并保存为 512 × 512 的 JPG。拖动图片调整位置，用滚轮或滑块放大缩小。</p>
+              </div>
+              <button class="soft-btn" id="changeCoverBtn" type="button">选择封面图片</button>
+            </div>
+          </div>
+          <input id="coverFileInput" type="file" accept="image/*" hidden>
+        </section>
+
+        <section class="part" id="partGallery">
+          <header class="part-head">
+            <div class="part-title"><span class="idx">02</span><h2>图片展示</h2></div>
+            <p>优先从画廊选择图片，可一次选择多张，也可以把图片直接拖进来</p>
+          </header>
+          <div class="gallery" id="gallery"></div>
+          <input id="galleryFileInput" type="file" accept="image/*" multiple hidden>
+        </section>
+
+        <section class="part" id="partPrompt">
+          <header class="part-head">
+            <div class="part-title"><span class="idx">03</span><h2>提示词</h2></div>
+            <p>记录图片对应的提示词，可随时撤销或回退到历史保存的版本</p>
+          </header>
+          <div class="prompt-tools">
+            <button class="tool-btn" id="undoBtn" type="button" title="撤销上一步修改">
+              <svg viewBox="0 0 24 24"><path d="M9 7L4 12l5 5"/><path d="M4 12h10a6 6 0 010 12"/></svg>撤销
+            </button>
+            <button class="tool-btn" id="redoBtn" type="button" title="重做">
+              <svg viewBox="0 0 24 24"><path d="M15 7l5 5-5 5"/><path d="M20 12H10a6 6 0 000 12"/></svg>重做
+            </button>
+            <span class="tool-sep"></span>
+            <button class="tool-btn" id="historyBtn" type="button" title="查看保存过的提示词历史">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>历史版本
+              <span class="badge" id="historyCount" hidden>0</span>
+            </button>
+            <div class="prompt-tools-right">
+              <label class="prompt-toggle" title="开启后可填写负面提示词">
+                <span>负面提示词</span>
+                <input id="negativePromptToggle" type="checkbox" role="switch" aria-label="是否有负面提示词">
+                <span class="prompt-switch" aria-hidden="true"></span>
+              </label>
+              <span class="prompt-stats" id="promptStats"></span>
+            </div>
+          </div>
+          <div class="prompt-inputs" id="promptInputs">
+            <div class="prompt-field" id="positiveField">
+              <span class="prompt-field-label" id="positiveLabel">正面提示词</span>
+              <textarea id="promptInput" class="prompt-input" placeholder="在这里输入这张图片对应的提示词……" spellcheck="false"></textarea>
+            </div>
+            <div class="prompt-field" id="negativeField" hidden>
+              <span class="prompt-field-label" id="negativeLabel">负面提示词</span>
+              <textarea id="negativePromptInput" class="prompt-input" placeholder="在这里输入不想出现的内容……" spellcheck="false"></textarea>
+            </div>
+          </div>
+          <div class="prompt-foot">
+            <span>修改会先留在当前页面，点击右上角“保存”后写入本机</span>
+            <span id="promptLen">0 字</span>
+          </div>
+        </section>
+      </div>
+    </section>
+  </div>
+
+  <!-- 画廊 -->
+  <div class="overlay" id="galleryOverlay" role="dialog" aria-modal="true" aria-label="画廊">
+    <section class="gallery-panel glass" id="galleryPanel">
+      <header class="gallery-bar">
+        <button class="icon-btn" id="galleryCloseBtn" type="button" title="返回" aria-label="返回">
+          <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div class="gallery-title-wrap">
+          <h2>画廊</h2>
+          <p id="galleryPath">画廊文件夹</p>
+        </div>
+        <div class="gallery-bar-actions">
+          <span class="count-pill" id="galleryCount">0 张图片</span>
+          <button class="soft-btn gallery-folder-btn" id="galleryFolderBtn" type="button" title="打开画廊文件夹">
+            <svg viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 012-2h4l2 2h7a2 2 0 012 2v7.5a2 2 0 01-2 2h-13a2 2 0 01-2-2v-9.5z"/></svg>
+            <span>文件夹</span>
+          </button>
+          <button class="soft-btn gallery-delete-btn" id="galleryDeleteBtn" type="button" title="选择并删除画廊里的图片" aria-pressed="false">
+            <svg viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></svg>
+            <span id="galleryDeleteLabel">删除</span>
+          </button>
+          <button class="icon-btn round-refresh" id="galleryRefreshBtn" type="button" title="刷新画廊（读取新下载的图片）" aria-label="刷新画廊">
+            <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 10-2.35 5.65"/><path d="M20 5v5h-5"/></svg>
+          </button>
+        </div>
+      </header>
+      <p class="gallery-hint" id="galleryHint">显示画廊文件夹里的图片。新下载的图片不会自动出现，点击右上角的圆形刷新按钮后才会显示。</p>
+      <div class="gallery-grid" id="galleryGrid"></div>
+      <footer class="gallery-delete-bar" id="galleryDeleteBar" hidden>
+        <span class="gallery-selected-count" id="gallerySelectedCount">已选择 0 张</span>
+        <div class="gallery-delete-actions">
+          <button class="ghost-btn" id="galleryCancelDeleteBtn" type="button">取消</button>
+          <button class="primary-btn danger" id="galleryConfirmDeleteBtn" type="button" disabled>确认删除</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <!-- 从画廊选择图片 -->
+  <div class="overlay overlay-top" id="pickerOverlay" role="dialog" aria-modal="true" aria-labelledby="pickerTitle">
+    <section class="gallery-panel glass picker-panel" id="pickerPanel">
+      <header class="gallery-bar">
+        <button class="icon-btn" id="pickerCloseBtn" type="button" title="取消" aria-label="取消">
+          <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div class="gallery-title-wrap">
+          <h2 id="pickerTitle">从画廊选择图片</h2>
+          <p id="pickerHint">优先从画廊中挑选；要使用其他位置的图片，请点击“其他文件夹”</p>
+        </div>
+        <div class="gallery-bar-actions">
+          <span class="count-pill" id="pickerCount">0 张图片</span>
+          <button class="soft-btn picker-other-btn" id="pickerOtherBtn" type="button" title="从其他文件夹选择图片">
+            <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
+            其他文件夹
+          </button>
+        </div>
+      </header>
+      <div class="gallery-grid" id="pickerGrid"></div>
+      <footer class="gallery-delete-bar" id="pickerFoot">
+        <span class="gallery-selected-count" id="pickerSelectedCount">已选择 0 张</span>
+        <div class="gallery-delete-actions">
+          <button class="ghost-btn" id="pickerCancelBtn" type="button">取消</button>
+          <button class="primary-btn" id="pickerConfirmBtn" type="button" disabled>使用所选</button>
+        </div>
+      </footer>
+    </section>
+  </div>
+
+  <!-- 历史版本 -->
+  <div class="overlay overlay-top" id="historyOverlay" role="dialog" aria-modal="true" aria-label="提示词历史版本">
+    <section class="history-panel glass">
+      <header class="subpanel-head">
+        <div>
+          <h2>提示词历史版本</h2>
+          <p>每次保存提示词时都会留下一个版本，点击“恢复此版本”即可回退</p>
+        </div>
+        <button class="icon-btn" id="historyCloseBtn" type="button" title="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div class="history-list" id="historyList"></div>
+    </section>
+  </div>
+
+  <!-- 裁剪封面 -->
+  <div class="overlay overlay-top" id="cropOverlay" role="dialog" aria-modal="true" aria-label="裁剪封面">
+    <section class="crop-panel glass">
+      <header class="subpanel-head">
+        <div>
+          <h2>裁剪封面</h2>
+          <p>拖动图片调整位置 · 滚轮或滑块缩放 · 框内方形区域将作为封面</p>
+        </div>
+        <button class="icon-btn" id="cropCloseBtn" type="button" title="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div class="crop-stage" id="cropStage">
+        <img id="cropImg" alt="待裁剪图片" draggable="false">
+        <div class="crop-frame" id="cropFrame">
+          <span class="crop-corner tl"></span>
+          <span class="crop-corner tr"></span>
+          <span class="crop-corner bl"></span>
+          <span class="crop-corner br"></span>
+          <span class="crop-grid"></span>
+        </div>
+      </div>
+      <footer class="crop-foot">
+        <div class="zoom-wrap">
+          <span class="zoom-label">缩放</span>
+          <input type="range" id="cropZoom" min="100" max="350" step="1" value="100" aria-label="缩放">
+          <output id="cropZoomVal">100%</output>
+        </div>
+        <button class="soft-btn" id="cropResetBtn" type="button">重置</button>
+        <div class="crop-spacer"></div>
+        <button class="ghost-btn" id="cropCancelBtn" type="button">取消</button>
+        <button class="primary-btn" id="cropConfirmBtn" type="button">确定裁剪</button>
+      </footer>
+    </section>
+  </div>
+
+  <!-- 图片放大预览 -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="图片预览">
+    <img id="lightboxImg" alt="图片预览">
+    <button class="lightbox-close" id="lightboxCloseBtn" type="button" title="关闭预览">
+      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+
+  <!-- 通用确认弹窗 -->
+  <div class="overlay overlay-top modal-layer" id="modalLayer" role="alertdialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal glass">
+      <h3 id="modalTitle"></h3>
+      <p id="modalText"></p>
+      <div class="modal-actions" id="modalActions"></div>
+    </div>
+  </div>
+
+  <!-- 生图 -->
+  <div class="overlay" id="genOverlay" role="dialog" aria-modal="true" aria-label="Krea2 生图">
+    <section class="gen-panel glass">
+      <header class="gen-bar">
+        <button class="icon-btn" id="genCloseBtn" type="button" title="收起生图（生成会在后台继续）" aria-label="收起生图（生成会在后台继续）">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+        <div class="gallery-title-wrap">
+          <h2>生图</h2>
+          <p id="genInstanceText">正在检测 ComfyUI…</p>
+        </div>
+        <div class="gallery-bar-actions">
+          <button class="soft-btn" id="genConfigToggleBtn" type="button" title="手动配置 ComfyUI 地址或安装目录">手动配置</button>
+          <button class="soft-btn" id="genReconnectBtn" type="button" title="检测并拉起 Krea2 实例">启动 / 连接</button>
+        </div>
+      </header>
+      <div class="gen-config" id="genConfigPanel" hidden>
+        <label class="gen-config-field">ComfyUI 地址
+          <input id="genConfigUrl" type="text" placeholder="http://127.0.0.1:8188" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="gen-config-field">安装目录（可选）
+          <input id="genConfigDir" type="text" placeholder="D:\Comfy-Desktop\ComfyUI-Installs\Krea2" autocomplete="off" spellcheck="false">
+        </label>
+        <button class="primary-btn" id="genConfigSaveBtn" type="button">保存并连接</button>
+        <span class="gen-config-note">地址留空会自动检测名字含 Krea 的 ComfyUI 桌面端实例</span>
+      </div>
+      <div class="gen-body">
+        <div class="gen-main">
+          <div class="gen-workflow-row">
+            <label for="genWorkflowSelect">工作流</label>
+            <select id="genWorkflowSelect" class="gen-select"></select>
+            <button class="soft-btn tiny" id="genReloadWorkflowsBtn" type="button">刷新列表</button>
+          </div>
+          <div class="gen-prompt-head">
+            <span class="gen-prompt-head-title">提示词</span>
+            <button class="soft-btn tiny" id="genImportPromptBtn" type="button">导入提示词</button>
+          </div>
+          <div class="gen-prompt-grid">
+            <div class="gen-field">
+              <label for="genPositiveInput">正面提示词</label>
+              <textarea id="genPositiveInput" class="gen-textarea" placeholder="输入正面提示词…" spellcheck="false"></textarea>
+            </div>
+            <div class="gen-field">
+              <label for="genNegativeInput">负面提示词</label>
+              <textarea id="genNegativeInput" class="gen-textarea" placeholder="输入不想出现的内容…" spellcheck="false"></textarea>
+            </div>
+          </div>
+          <div class="gen-controls">
+            <div class="gen-control">
+              <label for="genRatioSelect">比例</label>
+              <select id="genRatioSelect" class="gen-select"></select>
+            </div>
+            <div class="gen-control">
+              <label for="genSizeSelect">分辨率</label>
+              <select id="genSizeSelect" class="gen-select"></select>
+            </div>
+            <div class="gen-spacer"></div>
+            <button class="primary-btn" id="genGenerateBtn" type="button">生成</button>
+            <button class="soft-btn" id="genContinuousBtn" type="button" title="点击后持续生成；再次点击会在当前图片生成完成后结束">连续生成</button>
+            <button class="ghost-btn" id="genCancelBtn" type="button" hidden>取消生成</button>
+          </div>
+          <p class="gen-status" id="genStatus" role="status"></p>
+        </div>
+        <div class="gen-side">
+          <div class="gen-preview-box" id="genPreviewBox">
+            <div class="gen-preview-empty" id="genPreviewEmpty">生成结果会先显示在这里</div>
+            <img id="genPreviewImg" alt="生成预览" title="点击放大查看" hidden>
+          </div>
+          <div class="gen-thumb-strip" id="genThumbStrip" hidden>
+            <div class="gen-thumb-viewport" id="genThumbViewport">
+              <div class="gen-thumbs" id="genThumbs"></div>
+            </div>
+          </div>
+          <div class="gen-thumb-tools" id="genThumbTools" hidden>
+            <span class="gen-thumb-count" id="genThumbCount">0 张</span>
+            <div class="gen-thumb-tool-btns">
+              <button class="soft-btn tiny" id="genDeleteBtn" type="button" title="仅从预览列表移除，不会删除画廊或案例里的图片">删除当前</button>
+              <button class="soft-btn tiny" id="genDeleteAllBtn" type="button" title="清空预览列表，不会删除画廊或案例里的图片">全部删除</button>
+            </div>
+          </div>
+          <div class="gen-preview-meta" id="genPreviewMeta" hidden></div>
+          <div class="gen-actions" id="genActions" hidden>
+            <button class="primary-btn" id="genSaveGalleryBtn" type="button">保存到画廊</button>
+            <button class="soft-btn" id="genToCaseBtn" type="button">存为案例</button>
+          </div>
+          <div class="gen-case-chooser" id="genCaseChooser" hidden>
+            <div class="gen-case-chooser-head">把这张图加入…</div>
+            <div class="gen-case-chooser-actions">
+              <button class="soft-btn" id="genNewCaseBtn" type="button">新建案例</button>
+              <button class="soft-btn" id="genExistingCaseBtn" type="button">已有案例</button>
+              <button class="ghost-btn" id="genChooserCancelBtn" type="button">返回</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 选择已有案例 -->
+  <div class="overlay overlay-top" id="genCasePickOverlay" role="dialog" aria-modal="true" aria-label="选择已有案例">
+    <section class="gen-case-pick-panel glass">
+      <header class="gallery-bar">
+        <button class="icon-btn" id="genCasePickCloseBtn" type="button" title="返回" aria-label="返回">
+          <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div class="gallery-title-wrap">
+          <h2 id="genCasePickTitle">选择已有案例</h2>
+          <p id="genCasePickHint">点击案例即可把当前生成图添加进去</p>
+        </div>
+      </header>
+      <div class="gen-case-pick-search">
+        <div class="search-box" role="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+          <input id="genCaseSearchInput" type="text" placeholder="搜索案例名称…" autocomplete="off" spellcheck="false" aria-label="搜索案例名称">
+        </div>
+      </div>
+      <div class="gen-case-rail-viewport" id="genCaseRailViewport">
+        <div class="gen-case-rail" id="genCaseRail"></div>
+      </div>
+      <footer class="gen-case-pick-foot">
+        <span id="genCasePickCount">0 个案例</span>
+      </footer>
+    </section>
+  </div>
+
+  <!-- 生图预览缩略图右键菜单 -->
+  <div class="gen-thumb-menu" id="genThumbMenu" role="menu" hidden>
+    <button type="button" class="gen-thumb-menu-item" id="genThumbPromptBtn" role="menuitem">填入这组提示词</button>
+  </div>
+
+  <div class="toast-root" id="toastRoot" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+  <script src="comfy-gen.js"></script>
+</body>
+</html>

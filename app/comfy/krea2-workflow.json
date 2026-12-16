@@ -1,0 +1,184 @@
+{
+  "2": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_vae.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "masterpiece,very aesthetic,Kani2reR,NijiSIS,4x0style\n\n生成一个美女，棕色长发扎起来，上身穿着一件深蓝色JK短上衣，露出腰腹，露出肚脐和马甲线，下身穿着深蓝色紧身牛仔裤，腰上绑着褐色腰带，双腿修长\n\n人物走在现代街道上，雨天，人物左手撑着透明雨伞，右手自然下垂，整体风格偏冷色调\n\n远景镜头，完整街道",
+      "clip": [
+        "165",
+        1
+      ]
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "",
+      "clip": [
+        "165",
+        1
+      ]
+    }
+  },
+  "6": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "2",
+        0
+      ]
+    }
+  },
+  "7": {
+    "class_type": "KSamplerAdvanced",
+    "inputs": {
+      "add_noise": "enable",
+      "noise_seed": 190948768002789,
+      "steps": 10,
+      "cfg": 1.0,
+      "sampler_name": "er_sde",
+      "scheduler": "simple",
+      "start_at_step": 0,
+      "end_at_step": 10000,
+      "return_with_leftover_noise": "disable",
+      "model": [
+        "165",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "8",
+        0
+      ]
+    }
+  },
+  "8": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": 1280,
+      "height": 720,
+      "batch_size": 1
+    }
+  },
+  "71": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "Krea2/Tutorial",
+      "images": [
+        "6",
+        0
+      ]
+    }
+  },
+  "163": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
+      "type": "krea2",
+      "device": "default"
+    }
+  },
+  "165": {
+    "class_type": "LoraLoader",
+    "inputs": {
+      "lora_name": "krea2-masterpieces-v51.safetensors",
+      "strength_model": 0.7,
+      "strength_clip": 1.0,
+      "model": [
+        "262",
+        0
+      ],
+      "clip": [
+        "262",
+        1
+      ]
+    }
+  },
+  "241": {
+    "class_type": "LoraLoader",
+    "inputs": {
+      "lora_name": "Krea_2_in_real_krea2_3320272_epoch_20.safetensors",
+      "strength_model": 0.6,
+      "strength_clip": 1.0,
+      "model": [
+        "247",
+        0
+      ],
+      "clip": [
+        "163",
+        0
+      ]
+    }
+  },
+  "242": {
+    "class_type": "LoraLoader",
+    "inputs": {
+      "lora_name": "NIJISIS_krea2_V_2.safetensors",
+      "strength_model": 0.6,
+      "strength_clip": 1.0,
+      "model": [
+        "241",
+        0
+      ],
+      "clip": [
+        "241",
+        1
+      ]
+    }
+  },
+  "247": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "krea2_turbo_fp8_scaled.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "257": {
+    "class_type": "LoraLoader",
+    "inputs": {
+      "lora_name": "kieed_v1_epoch20.safetensors",
+      "strength_model": 0.6,
+      "strength_clip": 1.0,
+      "model": [
+        "242",
+        0
+      ],
+      "clip": [
+        "242",
+        1
+      ]
+    }
+  },
+  "262": {
+    "class_type": "LoraLoader",
+    "inputs": {
+      "lora_name": "kazutake-hazano_k2_v1.safetensors",
+      "strength_model": 0.85,
+      "strength_clip": 1.0,
+      "model": [
+        "257",
+        0
+      ],
+      "clip": [
+        "257",
+        1
+      ]
+    }
+  }
+}

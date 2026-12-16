@@ -1,4 +1,4 @@
-# Krea2图鉴
+﻿# Krea2图鉴
 
 **Krea2 Atlas** —— 一款为 Krea2 图片与提示词打造的本地收藏、整理与生图桌面应用。
 
@@ -42,7 +42,7 @@
 
 ## 快速开始
 
-1. 打开 [Releases](../../releases/latest)，下载 `Krea2图鉴-v1.0.0-win-x64.zip`
+1. 打开 [Releases](../../releases/latest)，下载 `Krea2-Atlas-v1.0.0-win-x64.zip`
 2. 解压到一个固定文件夹（例如 `D:\Krea2图鉴`）
 3. 运行 `Krea2图鉴.exe`
 4. 首次启动会自动创建空的 `data` 与 `图库` 文件夹

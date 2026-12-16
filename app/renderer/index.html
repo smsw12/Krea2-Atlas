@@ -321,7 +321,7 @@
         </div>
         <div class="gallery-bar-actions">
           <button class="soft-btn" id="genConfigToggleBtn" type="button" title="手动配置 ComfyUI 地址或安装目录">手动配置</button>
-          <button class="soft-btn" id="genReconnectBtn" type="button" title="检测并拉起 Krea2 实例">启动 / 连接</button>
+          <button class="soft-btn" id="genReconnectBtn" type="button" data-conn-state="off" title="检测并拉起 Krea2 实例"><span class="gen-conn-light" aria-hidden="true"></span><span>启动 / 连接</span></button>
         </div>
       </header>
       <div class="gen-config" id="genConfigPanel" hidden>
@@ -393,16 +393,38 @@
             <button class="primary-btn" id="genSaveGalleryBtn" type="button">保存到画廊</button>
             <button class="soft-btn" id="genToCaseBtn" type="button">存为案例</button>
           </div>
-          <div class="gen-case-chooser" id="genCaseChooser" hidden>
-            <div class="gen-case-chooser-head">把这张图加入…</div>
-            <div class="gen-case-chooser-actions">
-              <button class="soft-btn" id="genNewCaseBtn" type="button">新建案例</button>
-              <button class="soft-btn" id="genExistingCaseBtn" type="button">已有案例</button>
-              <button class="ghost-btn" id="genChooserCancelBtn" type="button">返回</button>
-            </div>
-          </div>
         </div>
       </div>
+    </section>
+  </div>
+
+  <!-- 存为案例：选择新建或已有案例 -->
+  <div class="overlay overlay-top" id="genCaseChooserOverlay" role="dialog" aria-modal="true" aria-label="存为案例">
+    <section class="gen-chooser-panel glass">
+      <header class="gen-chooser-head">
+        <div>
+          <h2>把这张图加入…</h2>
+          <p>选择新建案例，或添加到已有的案例中</p>
+        </div>
+        <button class="icon-btn" id="genChooserCloseBtn" type="button" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <div class="gen-chooser-cards">
+        <button class="gen-chooser-card" id="genNewCaseBtn" type="button">
+          <span class="gen-chooser-icon"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
+          <strong>新建案例</strong>
+          <span class="gen-chooser-desc">用正面提示词作标题，并自动带入正/负面提示词</span>
+        </button>
+        <button class="gen-chooser-card" id="genExistingCaseBtn" type="button">
+          <span class="gen-chooser-icon"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="3"/><path d="M4 15l4-4 4 4 3-3 5 5"/></svg></span>
+          <strong>已有案例</strong>
+          <span class="gen-chooser-desc">选择一个已有案例，把这张图添加进去</span>
+        </button>
+      </div>
+      <footer class="gen-chooser-foot">
+        <button class="ghost-btn" id="genChooserCancelBtn" type="button">取消</button>
+      </footer>
     </section>
   </div>
 

@@ -80,7 +80,8 @@
     genActions: $('genActions'),
     genSaveGalleryBtn: $('genSaveGalleryBtn'),
     genToCaseBtn: $('genToCaseBtn'),
-    genCaseChooser: $('genCaseChooser'),
+    genCaseChooserOverlay: $('genCaseChooserOverlay'),
+    genChooserCloseBtn: $('genChooserCloseBtn'),
     genNewCaseBtn: $('genNewCaseBtn'),
     genExistingCaseBtn: $('genExistingCaseBtn'),
     genChooserCancelBtn: $('genChooserCancelBtn'),
@@ -257,6 +258,16 @@
     }
     el.genCancelBtn.hidden = !generating;
     el.genReconnectBtn.disabled = generating || preparing || gen.continuous;
+    el.genReconnectBtn.dataset.connState = preparing
+      ? 'starting'
+      : gen.connected
+        ? 'on'
+        : 'off';
+    el.genReconnectBtn.title = preparing
+      ? '正在拉起 Krea2 实例…'
+      : gen.connected
+        ? '已连接 Krea2 实例，点击重新检测'
+        : '检测并拉起 Krea2 实例';
     el.genReloadWorkflowsBtn.disabled = generating || preparing || gen.continuous || !gen.connected;
     el.genConfigSaveBtn.disabled = generating || preparing || gen.continuous;
     el.genWorkflowSelect.disabled = generating || preparing || gen.workflows.length === 0;
@@ -475,6 +486,17 @@
     el.genThumbs.appendChild(frag);
   }
 
+  function openCaseChooser() {
+    if (!el.genCaseChooserOverlay) return;
+    closeThumbMenu();
+    openOverlay(el.genCaseChooserOverlay);
+  }
+
+  function closeCaseChooser() {
+    if (!el.genCaseChooserOverlay) return;
+    closeOverlay(el.genCaseChooserOverlay);
+  }
+
   function clearResult() {
     el.genPreviewImg.hidden = true;
     el.genPreviewImg.removeAttribute('src');
@@ -482,7 +504,7 @@
     el.genPreviewMeta.hidden = true;
     el.genPreviewMeta.textContent = '';
     el.genActions.hidden = true;
-    el.genCaseChooser.hidden = true;
+    closeCaseChooser();
     updateButtons();
   }
 
@@ -504,7 +526,7 @@
     el.genPreviewMeta.textContent = parts.join(' · ');
     el.genPreviewMeta.hidden = false;
     el.genActions.hidden = false;
-    el.genCaseChooser.hidden = true;
+    closeCaseChooser();
     updateButtons();
   }
 
@@ -520,7 +542,7 @@
     if (!item) return;
     closeThumbMenu();
     gen.currentId = id;
-    el.genCaseChooser.hidden = true;
+    closeCaseChooser();
     renderResultArea();
   }
 
@@ -532,7 +554,7 @@
       gen.items.push(item);
     }
     gen.currentId = item.result.id;
-    el.genCaseChooser.hidden = true;
+    closeCaseChooser();
     renderResultArea();
   }
 
@@ -545,7 +567,7 @@
       gen.currentId = next ? next.result.id : '';
     }
     closeThumbMenu();
-    el.genCaseChooser.hidden = true;
+    closeCaseChooser();
     renderResultArea();
   }
 
@@ -583,7 +605,7 @@
       gen.items = [];
       gen.currentId = '';
       closeThumbMenu();
-      el.genCaseChooser.hidden = true;
+      closeCaseChooser();
       renderResultArea();
       setStatus('已清空预览列表');
       toast('已清空预览列表');
@@ -775,7 +797,7 @@
         meta: item.result,
       });
       item.caseAdded = true;
-      if (currentItem() === item) el.genCaseChooser.hidden = true;
+      if (currentItem() === item) closeCaseChooser();
       setStatus(`已新建案例「${created.title}」`, 'success');
       toast(`已新建案例「${created.title}」`);
     } catch (err) {
@@ -875,7 +897,7 @@
       gen.pickMode === 'import'
         ? '点击案例即可把对应提示词导入到输入框'
         : '点击案例即可把当前生成图添加进去';
-    el.genCaseChooser.hidden = true;
+    closeCaseChooser();
     gen.caseQuery = '';
     el.genCaseSearchInput.value = '';
     gen.pickOpen = true;
@@ -943,7 +965,7 @@
       gen.pickOpen = false;
       closeOverlay(el.genCasePickOverlay);
       el.genCaseRail.replaceChildren();
-      if (currentItem() === item) el.genCaseChooser.hidden = true;
+      if (currentItem() === item) closeCaseChooser();
       setStatus(`已添加到案例「${added.title}」`, 'success');
       toast(`已添加到案例「${added.title}」`);
     } catch (err) {
@@ -1007,7 +1029,7 @@
     gen.open = true;
     openOverlay(el.genOverlay);
     if (!gen.ratiosFilled) fillRatios(FALLBACK_RATIOS, 'vertical', '1280x720', true);
-    el.genCaseChooser.hidden = true;
+    closeCaseChooser();
     closeThumbMenu();
     updateButtons();
     if (gen.preparing) {
@@ -1034,7 +1056,7 @@
     closeThumbMenu();
     closeOverlay(el.genOverlay);
     gen.open = false;
-    el.genCaseChooser.hidden = true;
+    closeCaseChooser();
     updateButtons();
   }
 
@@ -1111,11 +1133,19 @@
     el.genToCaseBtn.addEventListener('click', () => {
       const item = currentItem();
       if (!item || item.caseAdded || gen.addingCase) return;
-      el.genCaseChooser.hidden = !el.genCaseChooser.hidden;
+      openCaseChooser();
     });
     el.genChooserCancelBtn.addEventListener('click', () => {
-      el.genCaseChooser.hidden = true;
+      closeCaseChooser();
     });
+    if (el.genChooserCloseBtn) {
+      el.genChooserCloseBtn.addEventListener('click', closeCaseChooser);
+    }
+    if (el.genCaseChooserOverlay) {
+      el.genCaseChooserOverlay.addEventListener('mousedown', (e) => {
+        if (e.target === el.genCaseChooserOverlay) closeCaseChooser();
+      });
+    }
     el.genNewCaseBtn.addEventListener('click', () => {
       void newCaseNow();
     });
@@ -1148,6 +1178,10 @@
           e.preventDefault();
           e.stopPropagation();
           closeThumbMenu();
+        } else if (el.genCaseChooserOverlay && el.genCaseChooserOverlay.classList.contains('open')) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeCaseChooser();
         } else if (gen.pickOpen) {
           e.preventDefault();
           e.stopPropagation();

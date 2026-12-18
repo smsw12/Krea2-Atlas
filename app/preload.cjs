@@ -1,13 +1,28 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
+const { RESOLUTION_RATIOS } = require('./resolution-presets.cjs');
 
-contextBridge.exposeInMainWorld('krea', {
+const EDITION = (() => {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(__dirname, 'edition.json'), 'utf8'));
+    return data && data.edition === 'builtin' ? 'builtin' : 'full';
+  } catch {
+    return 'full';
+  }
+})();
+
+const api = {
+  edition: EDITION,
+  ratios: RESOLUTION_RATIOS,
   loadLibrary: () => ipcRenderer.invoke('library:load'),
   getCase: (id) => ipcRenderer.invoke('case:get', id),
   saveCase: (payload) => ipcRenderer.invoke('case:save', payload),
   deleteCase: (id) => ipcRenderer.invoke('case:delete', id),
   importMedia: (items, kind) => ipcRenderer.invoke('media:import', { items, kind }),
+  mediaRead: (name) => ipcRenderer.invoke('media:read', { name }),
   cleanupMedia: () => ipcRenderer.invoke('media:cleanup'),
   galleryList: () => ipcRenderer.invoke('gallery:list'),
   galleryRead: (names) => ipcRenderer.invoke('gallery:read', { names }),
@@ -22,15 +37,40 @@ contextBridge.exposeInMainWorld('krea', {
   },
   openDataFolder: () => ipcRenderer.invoke('app:openDataFolder'),
   openGalleryFolder: () => ipcRenderer.invoke('app:openGalleryFolder'),
+  openGithub: () =>
+    ipcRenderer.invoke('app:openExternal', {
+      url: 'https://github.com/smsw12/Krea2-Atlas/releases',
+    }),
+  settingsGet: () => ipcRenderer.invoke('settings:get'),
+  settingsUpdate: (payload) => ipcRenderer.invoke('settings:update', payload),
   comfyStatus: () => ipcRenderer.invoke('comfy:status'),
   comfyPrepare: () => ipcRenderer.invoke('comfy:prepare'),
   comfyWorkflows: (payload) => ipcRenderer.invoke('comfy:workflows', payload),
-  comfyConfigure: (payload) => ipcRenderer.invoke('comfy:configure', payload),
   comfyGenerate: (payload) => ipcRenderer.invoke('comfy:generate', payload),
   comfyCancel: () => ipcRenderer.invoke('comfy:cancel'),
   comfySaveToGallery: (id) => ipcRenderer.invoke('comfy:saveToGallery', { id }),
+  comfyGalleryStatus: (id) => ipcRenderer.invoke('comfy:galleryStatus', { id }),
+  comfyRemoveFromGallery: (id) => ipcRenderer.invoke('comfy:removeFromGallery', { id }),
   comfyAdopt: (id) => ipcRenderer.invoke('comfy:adopt', { id }),
   comfyDeleteResult: (id) => ipcRenderer.invoke('comfy:deleteResult', { id }),
   comfyClearResults: () => ipcRenderer.invoke('comfy:clearResults'),
+  comfyResults: () => ipcRenderer.invoke('comfy:results'),
+  aiStatus: () => ipcRenderer.invoke('ai:status'),
+  aiConfigure: (payload) => ipcRenderer.invoke('ai:configure', payload),
+  aiOptions: (payload) => ipcRenderer.invoke('ai:options', payload),
+  aiOptimize: (payload) => ipcRenderer.invoke('ai:optimize', payload),
+  aiBalance: () => ipcRenderer.invoke('ai:balance'),
+  onResultsCleared: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('comfy:results-cleared', listener);
+    return () => ipcRenderer.removeListener('comfy:results-cleared', listener);
+  },
   setDirty: (value) => ipcRenderer.send('app:set-dirty', !!value),
-});
+};
+
+if (EDITION === 'full') {
+  api.comfyConfigure = (payload) => ipcRenderer.invoke('comfy:configure', payload);
+}
+
+contextBridge.exposeInMainWorld('krea', api);

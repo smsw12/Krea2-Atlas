@@ -2,62 +2,33 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
+const net = require('node:net');
 const crypto = require('node:crypto');
-const { spawn, execFile } = require('node:child_process');
-const { nativeImage } = require('electron');
-const { readCanvasDrafts, uiGraphToApi } = require('./comfy-draft.cjs');
+const { spawn, spawnSync } = require('node:child_process');
+const { uiGraphToApi } = require('./comfy-draft.cjs');
+const { isSafeMediaName } = require('./library.cjs');
+const { renumberGallery } = require('./gallery-renumber.cjs');
+const {
+  RESOLUTION_RATIOS,
+  DEFAULT_RATIO_ID,
+  DEFAULT_SIZE_KEY,
+  resolveResolution,
+} = require('./resolution-presets.cjs');
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8188';
-const KREA2_DEFAULT_PROMPT = 'masterpiece,very aesthetic,Kani2reR,NijiSIS,4x0style';
+const PORT_START = 8188;
+const PORT_END = 8288;
+const BUILTIN_WORKFLOW_LABEL = 'Krea2 动漫生图';
+const BUILTIN_WORKFLOW_API = 'krea2-builtin-workflow-api.json';
 const SAMPLER_TYPES = new Set(['KSampler', 'KSamplerAdvanced']);
 const MAX_PROMPT_CHARS = 8000;
 const MAX_IMAGE_BYTES = 80 * 1024 * 1024;
 const POLL_INTERVAL_MS = 500;
-const DESKTOP_READY_TIMEOUT_MS = 150000;
+const READY_TIMEOUT_MS = 180000;
 const GENERATE_TIMEOUT_MS = 15 * 60 * 1000;
-const COMFY_HOME = 'comfy';
 const RESULT_PREFIX = 'gen_';
-
-const KREA2_RATIOS = [
-  {
-    id: 'vertical',
-    label: '16:9 横图',
-    sizes: [
-      { key: '1920x1080', width: 1920, height: 1080 },
-      { key: '1280x720', width: 1280, height: 720 },
-    ],
-  },
-  {
-    id: 'horizontal',
-    label: '9:16 竖图',
-    sizes: [
-      { key: '1080x1920', width: 1080, height: 1920 },
-      { key: '720x1280', width: 720, height: 1280 },
-    ],
-  },
-  {
-    id: 'r43',
-    label: '4:3 横图',
-    sizes: [
-      { key: '1440x1080', width: 1440, height: 1080 },
-      { key: '960x720', width: 960, height: 720 },
-    ],
-  },
-  {
-    id: 'r34',
-    label: '3:4 竖图',
-    sizes: [
-      { key: '1080x1440', width: 1080, height: 1440 },
-      { key: '720x960', width: 720, height: 960 },
-    ],
-  },
-  {
-    id: 'square',
-    label: '1:1 方图',
-    sizes: [{ key: '1024x1024', width: 1024, height: 1024 }],
-  },
-];
+const MAX_WORKFLOW_FILES = 60;
+const MAX_WORKFLOW_READS = 40;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -78,13 +49,12 @@ function normalizeBaseURL(value) {
 }
 
 function joinUrl(baseURL, route) {
-  return baseURL.replace(/\/+$/, '') + route;
+  return String(baseURL || '').replace(/\/+$/, '') + route;
 }
 
 function readJsonSafe(file, fallback) {
   try {
-    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return data;
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
     return fallback;
   }
@@ -94,6 +64,7 @@ function writeJsonAtomic(file, data) {
   const text = JSON.stringify(data, null, 2);
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, text);
     fs.renameSync(tmp, file);
   } catch {
@@ -104,6 +75,24 @@ function writeJsonAtomic(file, data) {
     }
     fs.writeFileSync(file, text);
   }
+}
+
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', () => resolve(false));
+    server.listen({ port, host: '127.0.0.1', exclusive: true }, () => {
+      server.close(() => resolve(true));
+    });
+  });
+}
+
+async function findFreePort(start = PORT_START, end = PORT_END) {
+  for (let port = start; port <= end; port += 1) {
+    if (await isPortFree(port)) return port;
+  }
+  throw new Error('没有可用的本地端口用于启动内置 ComfyUI（8188-8288 已占满）');
 }
 
 function sniffImageExtension(bytes) {
@@ -149,18 +138,40 @@ function upstreamTextNode(graph, sampler, inputKey) {
   return null;
 }
 
-function isKrea2Graph(graph) {
-  if (!graph || typeof graph !== 'object' || Array.isArray(graph)) return false;
-  let kreaUnet = false;
-  let sampler = false;
+function analyzeGraph(graph) {
+  const result = {
+    hasSampler: false,
+    hasPositive: false,
+    hasNegative: false,
+    hasSeed: false,
+    hasResolution: false,
+  };
+  if (!graph || typeof graph !== 'object' || Array.isArray(graph)) return result;
   for (const node of Object.values(graph)) {
     if (!node || typeof node !== 'object') continue;
-    const inputs = node.inputs || {};
     const type = String(node.class_type || '');
-    if (type === 'UNETLoader' && /krea/i.test(String(inputs.unet_name || ''))) kreaUnet = true;
-    if (SAMPLER_TYPES.has(type)) sampler = true;
+    const inputs = node.inputs && typeof node.inputs === 'object' ? node.inputs : {};
+    if (SAMPLER_TYPES.has(type)) {
+      result.hasSampler = true;
+      if (!result.hasPositive) result.hasPositive = !!upstreamTextNode(graph, node, 'positive');
+      if (!result.hasNegative) result.hasNegative = !!upstreamTextNode(graph, node, 'negative');
+      if (
+        Object.prototype.hasOwnProperty.call(inputs, 'seed') ||
+        Object.prototype.hasOwnProperty.call(inputs, 'noise_seed')
+      ) {
+        result.hasSeed = true;
+      }
+    }
+    if (
+      (/^Empty.*Latent/i.test(type) &&
+        Object.prototype.hasOwnProperty.call(inputs, 'width') &&
+        Object.prototype.hasOwnProperty.call(inputs, 'height')) ||
+      /ResolutionSelector$/.test(type)
+    ) {
+      result.hasResolution = true;
+    }
   }
-  return kreaUnet && sampler;
+  return result;
 }
 
 function looksLikeApiGraph(graph) {
@@ -169,28 +180,33 @@ function looksLikeApiGraph(graph) {
   return values.length > 0 && values.some((node) => node && typeof node.class_type === 'string');
 }
 
-function injectKrea2Inputs(graph, options) {
+/**
+ * 把提示词直接写入工作流传入的文本节点；缺少正/负面节点时保留原工作流内容。
+ * 不添加任何内置默认提示词，不修改采样器的 cfg 等参数。
+ */
+function injectPromptInputs(graph, options) {
   const prompt = options.prompt;
   const negativePrompt = options.negativePrompt;
   const seed = options.seed;
-  let positive = null;
-  let negative = null;
+  let positive = false;
+  let negative = false;
   let seeded = false;
   for (const node of Object.values(graph)) {
     if (!node || typeof node !== 'object') continue;
     if (!SAMPLER_TYPES.has(String(node.class_type || ''))) continue;
-    if (positive === null) {
-      positive = upstreamTextNode(graph, node, 'positive');
-      if (positive !== null) {
-        positive.inputs.text =
-          typeof prompt === 'string' && prompt.trim() !== ''
-            ? `${KREA2_DEFAULT_PROMPT}, ${prompt}`
-            : KREA2_DEFAULT_PROMPT;
+    if (!positive) {
+      const target = upstreamTextNode(graph, node, 'positive');
+      if (target) {
+        target.inputs.text = prompt;
+        positive = true;
       }
     }
-    if (negative === null) {
-      negative = upstreamTextNode(graph, node, 'negative');
-      if (negative !== null) negative.inputs.text = negativePrompt;
+    if (!negative) {
+      const target = upstreamTextNode(graph, node, 'negative');
+      if (target) {
+        target.inputs.text = negativePrompt;
+        negative = true;
+      }
     }
     if (node.inputs && typeof node.inputs === 'object') {
       if (Object.prototype.hasOwnProperty.call(node.inputs, 'seed')) {
@@ -203,48 +219,46 @@ function injectKrea2Inputs(graph, options) {
       }
     }
   }
-  if (positive === null) throw new Error('Krea2 画布工作流里找不到正面提示词节点');
-  if (negative === null) throw new Error('Krea2 画布工作流里找不到负面提示词节点');
-  if (!seeded) throw new Error('Krea2 画布工作流里找不到随机种子');
+  if (!seeded) throw new Error('工作流里找不到随机种子参数（seed / noise_seed）');
+  return { positive, negative };
 }
 
-function applyKrea2Resolution(graph, width, height) {
-  const w = Number(width);
-  const h = Number(height);
+function applyResolution(graph, ratio, size) {
+  const w = Number(size.width);
+  const h = Number(size.height);
   if (!Number.isFinite(w) || !Number.isFinite(h) || w < 64 || h < 64) {
     throw new Error('分辨率无效');
   }
   let count = 0;
   for (const node of Object.values(graph)) {
     if (!node || typeof node !== 'object' || !node.inputs) continue;
-    if (!/^Empty.*Latent/i.test(String(node.class_type || ''))) continue;
-    if (
-      !Object.prototype.hasOwnProperty.call(node.inputs, 'width') ||
-      !Object.prototype.hasOwnProperty.call(node.inputs, 'height')
-    ) {
+    const type = String(node.class_type || '');
+    const inputs = node.inputs;
+    if (/ResolutionSelector$/.test(type)) {
+      if (Object.prototype.hasOwnProperty.call(inputs, 'aspect_ratio') && ratio.selector) {
+        inputs.aspect_ratio = ratio.selector;
+      }
+      if (Object.prototype.hasOwnProperty.call(inputs, 'megapixels')) {
+        inputs.megapixels = Number(((w * h) / (1024 * 1024)).toFixed(4));
+      }
+      if (Object.prototype.hasOwnProperty.call(inputs, 'multiple')) {
+        inputs.multiple = 8;
+      }
+      count += 1;
       continue;
     }
-    node.inputs.width = Math.round(w);
-    node.inputs.height = Math.round(h);
-    count += 1;
+    if (/^Empty.*Latent/i.test(type) &&
+        Object.prototype.hasOwnProperty.call(inputs, 'width') &&
+        Object.prototype.hasOwnProperty.call(inputs, 'height')) {
+      inputs.width = Math.round(w);
+      inputs.height = Math.round(h);
+      count += 1;
+    }
   }
-  if (count === 0) throw new Error('Krea2 画布工作流里找不到“空Latent图像”节点，无法设置分辨率');
-}
-
-function workflowFromHistoryRecord(record) {
-  const prompt = record && record.prompt;
-  if (Array.isArray(prompt)) return prompt[2];
-  if (prompt && typeof prompt === 'object') return prompt.prompt || prompt;
-  return null;
-}
-
-function historyRecordSucceeded(record) {
-  const status = record && record.status;
-  if (status && status.status_str === 'error') return false;
-  if (typeof (status && status.status_str) === 'string' && status.status_str !== '' &&
-      status.status_str !== 'success') return false;
-  if (status && status.status_str === 'success') return true;
-  return !!(record && record.outputs && Object.keys(record.outputs).length > 0);
+  if (count === 0) {
+    throw new Error('工作流里找不到可设置分辨率的节点（空 Latent 图像或分辨率选择器），暂时不支持该工作流');
+  }
+  return { width: Math.round(w), height: Math.round(h), applied: count };
 }
 
 function historyErrorMessage(record) {
@@ -258,7 +272,7 @@ function historyErrorMessage(record) {
     detail = String(info.exception_message || info.exception_type || '').trim();
     if (detail) break;
   }
-  return detail || 'ComfyUI 生成失败，请查看 ComfyUI 窗口中的报错';
+  return detail || 'ComfyUI 生成失败，请查看 ComfyUI 运行日志';
 }
 
 async function saveGalleryImage(bytes, galleryDir) {
@@ -282,22 +296,29 @@ async function saveGalleryImage(bytes, galleryDir) {
       throw err;
     }
   }
-  throw new Error('无法在方案库中分配文件名');
+  throw new Error('无法在画廊中分配文件名');
 }
 
 class ComfyService {
-  constructor({ dataDir, galleryDir, library, resourcesDir }) {
+  constructor({ dataDir, galleryDir, library, resourcesDir, edition, modelRoot }) {
     this.dataDir = dataDir;
     this.galleryDir = galleryDir;
     this.library = library;
     this.resourcesDir = resourcesDir;
+    this.edition = edition === 'builtin' ? 'builtin' : 'full';
+    this.appRoot = path.resolve(resourcesDir, '..', '..');
+    this.modelRoot = modelRoot ? path.resolve(modelRoot) : this.appRoot;
+    this.comfyDir = path.join(this.appRoot, 'comfyui');
     this.configPath = path.join(dataDir, 'comfy-config.json');
+    this.prefsPath = path.join(dataDir, 'comfy-prefs.json');
     this.runtimeDir = path.join(dataDir, '.runtime');
     this.resultDir = path.join(this.runtimeDir, 'generated');
-    this.desktopDir = path.join(
-      process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-      'Comfy Desktop'
-    );
+    this.comfyOutputDir = path.join(this.runtimeDir, 'comfy-output');
+    this.comfyInputDir = path.join(this.runtimeDir, 'comfy-input');
+    this.comfyTempDir = path.join(this.runtimeDir, 'comfy-temp');
+    this.comfyUserDir = path.join(this.runtimeDir, 'comfy-user');
+    this.extraModelPathsFile = path.join(this.runtimeDir, 'extra_model_paths.yaml');
+    this.launchLogPath = path.join(this.runtimeDir, 'comfyui.log');
     this.results = new Map();
     this.workflowGraphs = null;
     this.workflowBase = '';
@@ -305,99 +326,159 @@ class ComfyService {
     this.objectInfoBase = '';
     this.active = null;
     this._preparePromise = null;
+    this._builtinChild = null;
+    this._builtinGraph = null;
+    this.prefs = this._loadPrefs();
+    this.builtinWorkflowPath = path.join(resourcesDir, 'comfy', BUILTIN_WORKFLOW_API);
+    this.externalBaseURL = this.edition === 'builtin' ? '' : this._readExternalBaseURL();
+  }
+
+  _loadPrefs() {
+    const raw = readJsonSafe(this.prefsPath, {});
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const ports = {};
+    if (obj.ports && typeof obj.ports === 'object' && !Array.isArray(obj.ports)) {
+      for (const [key, value] of Object.entries(obj.ports)) {
+        const port = Number(value);
+        if (Number.isInteger(port) && port >= 1 && port <= 65535) ports[String(key)] = port;
+      }
+    }
+    return { ports };
+  }
+
+  _savePrefs() {
+    try {
+      writeJsonAtomic(this.prefsPath, this.prefs);
+    } catch {
+      /* 偏好写入失败不影响当前会话 */
+    }
+  }
+
+  _readExternalBaseURL() {
+    if (this.edition === 'builtin') return '';
+    const raw = readJsonSafe(this.configPath, {});
+    const cfg = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    return normalizeBaseURL(cfg.baseURL);
   }
 
   async init() {
-    await fs.promises.rm(this.resultDir, { recursive: true, force: true }).catch(() => {});
     await fs.promises.mkdir(this.resultDir, { recursive: true }).catch(() => {});
+    await this.loadStoredResults();
   }
 
-  loadConfig() {
-    const raw = readJsonSafe(this.configPath, {});
-    const cfg = raw && typeof raw === 'object' ? raw : {};
-    return {
-      baseURL: normalizeBaseURL(cfg.baseURL),
-      installDir: typeof cfg.installDir === 'string' ? cfg.installDir.trim() : '',
-      label: typeof cfg.label === 'string' ? cfg.label.trim() : '',
-    };
+  async loadStoredResults() {
+    this.results.clear();
+    let entries = [];
+    try {
+      entries = await fs.promises.readdir(this.resultDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const metas = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const id = entry.name.slice(0, -5);
+      if (!this.isSafeResultId(id)) continue;
+      const data = readJsonSafe(path.join(this.resultDir, entry.name), null);
+      if (!data || data.id !== id || typeof data.file !== 'string') continue;
+      if (path.basename(data.file) !== data.file || !data.file.startsWith(id + '.')) continue;
+      if (!fs.existsSync(path.join(this.resultDir, data.file))) continue;
+      metas.push(data);
+    }
+    metas.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+    for (const meta of metas) this.results.set(meta.id, meta);
+  }
+
+  getResults() {
+    return Array.from(this.results.values()).sort(
+      (a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0)
+    );
+  }
+
+  _persistResultMeta(meta) {
+    try {
+      writeJsonAtomic(path.join(this.resultDir, meta.id + '.json'), meta);
+    } catch {
+      /* sidecar 写失败不影响当前会话 */
+    }
+  }
+
+  mode() {
+    return this.externalBaseURL ? 'external' : 'builtin';
   }
 
   configure(input) {
-    const payload = input && typeof input === 'object' ? input : {};
-    const cfg = { baseURL: '', installDir: '', label: '' };
-    if (typeof payload.baseURL === 'string' && payload.baseURL.trim() !== '') {
-      const normalized = normalizeBaseURL(payload.baseURL);
-      if (!normalized) throw new Error('ComfyUI 地址无效，示例：http://127.0.0.1:8188');
-      cfg.baseURL = normalized;
+    if (this.edition === 'builtin') {
+      throw new Error('内置版不支持接入外部 ComfyUI');
     }
-    if (typeof payload.installDir === 'string') cfg.installDir = payload.installDir.trim();
-    if (typeof payload.label === 'string') cfg.label = payload.label.trim();
-    writeJsonAtomic(this.configPath, cfg);
+    const payload = input && typeof input === 'object' ? input : {};
+    let baseURL = '';
+    if (typeof payload.baseURL === 'string' && payload.baseURL.trim() !== '') {
+      baseURL = normalizeBaseURL(payload.baseURL);
+      if (!baseURL) throw new Error('ComfyUI 地址无效，示例：http://127.0.0.1:8188');
+    }
+    writeJsonAtomic(this.configPath, { baseURL });
+    this.externalBaseURL = baseURL;
     this.workflowGraphs = null;
     this.workflowBase = '';
     this.objectInfo = null;
     this.objectInfoBase = '';
-    return { config: cfg };
+    return { config: { baseURL }, mode: this.mode() };
   }
 
-  discover() {
-    const cfg = this.loadConfig();
-    if (cfg.baseURL) {
-      return {
-        id: 'custom',
-        label: cfg.label || '手动配置的实例',
-        baseURL: cfg.baseURL,
-        installPath: cfg.installDir || '',
-        launchArgs: [],
-        source: 'custom',
-      };
-    }
-    if (cfg.installDir) {
-      return {
-        id: 'custom',
-        label: cfg.label || '手动配置的实例',
-        baseURL: DEFAULT_BASE_URL,
-        installPath: cfg.installDir,
-        launchArgs: [],
-        source: 'custom',
-      };
-    }
-    const installations = readJsonSafe(path.join(this.desktopDir, 'installations.json'), []);
-    const list = Array.isArray(installations)
-      ? installations
-      : Array.isArray(installations && installations.installations)
-        ? installations.installations
-        : [];
-    const found = list.find(
-      (item) =>
-        item &&
-        typeof item.installPath === 'string' &&
-        item.installPath.trim() !== '' &&
-        /krea/i.test(`${item.id || ''} ${item.name || ''}`)
-    );
-    if (!found) return null;
-    return {
-      id: String(found.id || 'krea2'),
-      label: String(found.name || 'Krea2'),
-      baseURL: DEFAULT_BASE_URL,
-      installPath: found.installPath.trim(),
-      launchArgs: Array.isArray(found.launchArgs) ? found.launchArgs.map(String) : [],
-      source: 'desktop',
-    };
+  _portFreeCheck(port) {
+    return isPortFree(port);
   }
 
-  publicInstance(instance) {
-    if (!instance) return null;
-    return {
-      id: instance.id,
-      label: instance.label,
-      baseURL: instance.baseURL,
-      installPath: instance.installPath ? instance.installPath : '',
-      source: instance.source,
-    };
+  builtinBaseURL() {
+    const port = this.prefs.ports.builtin || PORT_START;
+    return `http://127.0.0.1:${port}`;
+  }
+
+  resolveBundledLaunch() {
+    const dir = this.comfyDir;
+    const main = path.join(dir, 'ComfyUI', 'main.py');
+    const candidates = [
+      {
+        python: path.join(dir, 'ComfyUI', '.venv', 'Scripts', 'python.exe'),
+        main,
+        cwd: path.join(dir, 'ComfyUI'),
+      },
+      {
+        python: path.join(dir, 'standalone-env', 'python.exe'),
+        main,
+        cwd: path.join(dir, 'ComfyUI'),
+      },
+      {
+        python: path.join(dir, 'ComfyUI', 'python_embeded', 'python.exe'),
+        main,
+        cwd: path.join(dir, 'ComfyUI'),
+      },
+    ];
+    return candidates.find((item) => fs.existsSync(item.python) && fs.existsSync(item.main)) || null;
+  }
+
+  isBundledReady() {
+    return !!this.resolveBundledLaunch();
+  }
+
+  writeExtraModelPaths() {
+    const base = this.modelRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+    const text = [
+      'krea2_app:',
+      `    base_path: ${base}`,
+      '    diffusion_models: diffusion_models/',
+      '    text_encoders: text_encoders/',
+      '    vae: vae/',
+      '    loras: loras/',
+      '',
+    ].join('\n');
+    fs.mkdirSync(path.dirname(this.extraModelPathsFile), { recursive: true });
+    fs.writeFileSync(this.extraModelPathsFile, text, 'utf8');
   }
 
   async probe(baseURL, timeoutMs = 1500) {
+    if (!baseURL) return { healthy: false, error: '地址为空' };
     try {
       const res = await fetch(joinUrl(baseURL, '/system_stats'), {
         signal: AbortSignal.timeout(timeoutMs),
@@ -410,44 +491,72 @@ class ComfyService {
         '';
       return { healthy: true, version: String(version || ''), error: '' };
     } catch (err) {
-      const msg = err && err.name === 'TimeoutError' ? '连接超时' : err && err.message ? err.message : String(err);
+      const msg =
+        err && err.name === 'TimeoutError'
+          ? '连接超时'
+          : err && err.message
+            ? err.message
+            : String(err);
       return { healthy: false, error: msg };
     }
   }
 
   async status() {
-    const instance = this.discover();
-    if (!instance) {
+    const mode = this.mode();
+    const baseURL = mode === 'external' ? this.externalBaseURL : this.builtinBaseURL();
+    const base = {
+      edition: this.edition,
+      mode,
+      externalBaseURL: this.externalBaseURL,
+      baseURL,
+      found: true,
+    };
+    if (mode === 'builtin' && !this.isBundledReady()) {
       return {
-        found: false,
+        ...base,
         healthy: false,
-        instance: null,
-        error: '未检测到名字含 Krea 的 ComfyUI 实例，可以手动填写地址或安装目录',
+        version: '',
+        error: '内置 ComfyUI 运行文件缺失，请重新下载完整软件压缩包',
       };
     }
-    const health = await this.probe(instance.baseURL, 1500);
+    const health =
+      mode === 'builtin'
+        ? await this.probe(baseURL, 1200)
+        : await this.probe(baseURL, 2500);
     return {
-      found: true,
+      ...base,
       healthy: health.healthy,
       version: health.version || '',
-      instance: this.publicInstance(instance),
-      error: health.healthy ? '' : health.error || '尚未连接',
+      error: health.healthy
+        ? ''
+        : mode === 'external'
+          ? `外部 ComfyUI 未连接：${baseURL}`
+          : '内置 ComfyUI 尚未启动',
     };
   }
 
   async prepare() {
     if (this._preparePromise) return this._preparePromise;
     this._preparePromise = (async () => {
-      const instance = this.discover();
-      if (!instance) {
-        throw new Error('未检测到名字含 Krea 的 ComfyUI 实例，请手动填写 ComfyUI 地址或安装目录');
+      if (this.mode() === 'external') {
+        const baseURL = this.externalBaseURL;
+        const health = await this.probe(baseURL, 3000);
+        if (!health.healthy) {
+          throw new Error(
+            `无法连接外部 ComfyUI（${baseURL}）：${health.error || '连接失败'}。请确认外部 ComfyUI 已启动且地址正确`
+          );
+        }
+        return { mode: 'external', baseURL, version: health.version || '' };
       }
-      const health = await this.probe(instance.baseURL, 1500);
-      if (health.healthy) {
-        return { instance: this.publicInstance(instance), version: health.version || '' };
+      if (!this.isBundledReady()) {
+        throw new Error('内置 ComfyUI 运行文件缺失，请重新下载完整软件压缩包');
       }
-      await this.launchInstance(instance);
-      return { instance: this.publicInstance(instance) };
+      const existing = await this.probe(this.builtinBaseURL(), 1200);
+      if (existing.healthy) {
+        return { mode: 'builtin', baseURL: this.builtinBaseURL(), version: existing.version || '' };
+      }
+      const launched = await this.launchBuiltin();
+      return { mode: 'builtin', baseURL: launched.baseURL, version: launched.version || '' };
     })();
     try {
       return await this._preparePromise;
@@ -456,86 +565,97 @@ class ComfyService {
     }
   }
 
-  async launchInstance(instance) {
-    if (instance.source === 'custom') {
-      await this.launchCustom(instance);
-      return;
+  async launchBuiltin() {
+    const launch = this.resolveBundledLaunch();
+    if (!launch) throw new Error('内置 ComfyUI 运行文件缺失，请重新下载完整软件压缩包');
+    const existing = await this.probe(this.builtinBaseURL(), 1200);
+    if (existing.healthy) {
+      return { baseURL: this.builtinBaseURL(), version: existing.version || '' };
     }
-    const pyRows = await this.queryPythonProcesses().catch(() => []);
-    const pyComfy = pyRows.filter((row) => /ComfyUI[\\/]main\.py/i.test(row.commandLine || ''));
-    const targetPy = pyComfy.filter(
-      (row) =>
-        instance.installPath &&
-        String(row.commandLine || '').toLowerCase().includes(instance.installPath.toLowerCase())
-    );
-    if (targetPy.length > 0) {
-      await this.waitForHealth(instance.baseURL, 60000, null);
-      return;
+    let port = this.prefs.ports.builtin || 0;
+    if (!port || !(await isPortFree(port))) {
+      port = await findFreePort();
+      this.prefs.ports.builtin = port;
+      this._savePrefs();
     }
-    const desktopRows = await this.queryDesktopProcesses().catch(() => []);
-    if (desktopRows.length > 0) {
-      const closeRes = await this.closeDesktop(desktopRows).catch(() => null);
-      if (!closeRes) {
-        throw new Error('关闭当前 ComfyUI 桌面端实例失败，请先在桌面端退出后再试');
-      }
-    } else if (pyComfy.length > 0) {
-      throw new Error('检测到其他 ComfyUI 进程正在运行，请先关闭它或手动配置地址');
-    }
-    const exe = await this.findDesktopExe();
-    this.writeDesktopAutoLaunch(instance.id);
-    this.writeDesktopLastSession(instance.id);
-    this.rememberDesktopExe(exe);
-    const launched = this.launchDesktopApp(exe);
-    await this.waitForHealth(instance.baseURL, DESKTOP_READY_TIMEOUT_MS, launched);
-  }
-
-  async launchCustom(instance) {
-    const dir = instance.installPath;
-    if (!dir) {
-      throw new Error('无法连接手动配置的 ComfyUI 地址，且没有填写安装目录');
-    }
-    const candidates = [
-      {
-        python: path.join(dir, 'ComfyUI', '.venv', 'Scripts', 'python.exe'),
-        main: path.join(dir, 'ComfyUI', 'main.py'),
-        cwd: path.join(dir, 'ComfyUI'),
-      },
-      {
-        python: path.join(dir, '.venv', 'Scripts', 'python.exe'),
-        main: path.join(dir, 'main.py'),
-        cwd: dir,
-      },
-      {
-        python: path.join(dir, 'python_embeded', 'python.exe'),
-        main: path.join(dir, 'ComfyUI', 'main.py'),
-        cwd: path.join(dir, 'ComfyUI'),
-      },
+    const baseURL = `http://127.0.0.1:${port}`;
+    await fs.promises.mkdir(this.comfyOutputDir, { recursive: true }).catch(() => {});
+    await fs.promises.mkdir(this.comfyInputDir, { recursive: true }).catch(() => {});
+    await fs.promises.mkdir(this.comfyTempDir, { recursive: true }).catch(() => {});
+    await fs.promises.mkdir(this.comfyUserDir, { recursive: true }).catch(() => {});
+    this.writeExtraModelPaths();
+    const args = [
+      '-s',
+      launch.main,
+      '--port',
+      String(port),
+      '--listen',
+      '127.0.0.1',
+      '--extra-model-paths-config',
+      this.extraModelPathsFile,
+      '--output-directory',
+      this.comfyOutputDir,
+      '--input-directory',
+      this.comfyInputDir,
+      '--temp-directory',
+      this.comfyTempDir,
+      '--user-directory',
+      this.comfyUserDir,
+      '--preview-method',
+      'none',
+      '--disable-auto-launch',
     ];
-    const found = candidates.find(
-      (c) => fs.existsSync(c.python) && fs.existsSync(c.main)
-    );
-    if (!found) {
-      throw new Error('安装目录里找不到可启动的 ComfyUI（缺少 python 或 main.py）');
-    }
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
-    const child = spawn(found.python, ['-s', found.main], {
-      cwd: found.cwd,
+    env.PYTHONUNBUFFERED = '1';
+    env.PYTHONIOENCODING = 'utf-8';
+    env.PYTHONUTF8 = '1';
+    if (!env.PYTORCH_CUDA_ALLOC_CONF) env.PYTORCH_CUDA_ALLOC_CONF = 'expandable_segments:True';
+    try {
+      fs.mkdirSync(this.runtimeDir, { recursive: true });
+      fs.writeFileSync(
+        this.launchLogPath,
+        `[${new Date().toISOString()}] launch builtin\n${launch.python} ${args.join(' ')}\n`
+      );
+    } catch {
+      /* 日志失败不影响启动 */
+    }
+    let logFd = -1;
+    try {
+      logFd = fs.openSync(this.launchLogPath, 'a');
+    } catch {
+      logFd = -1;
+    }
+    const child = spawn(launch.python, args, {
+      cwd: launch.cwd,
       env,
-      detached: true,
-      stdio: 'ignore',
+      detached: false,
+      stdio: logFd >= 0 ? ['ignore', logFd, logFd] : 'ignore',
       windowsHide: true,
     });
+    if (logFd >= 0) {
+      try {
+        fs.closeSync(logFd);
+      } catch {
+        /* ignore */
+      }
+    }
     let state = null;
     child.once('error', (error) => {
       state = { error };
     });
     child.once('exit', (code, signal) => {
       state = { code, signal };
+      if (this._builtinChild === child) this._builtinChild = null;
     });
     child.unref && child.unref();
+    this._builtinChild = child;
     const launched = {
-      hasExited: () => state !== null,
+      pid: child.pid,
+      child,
+      baseURL,
+      logPath: this.launchLogPath,
+      hasExited: () => state !== null && (!!state.error || Number(state.code) !== 0),
       describeExit: () =>
         state && state.error
           ? `无法启动进程：${state.error.message || state.error}`
@@ -543,7 +663,43 @@ class ComfyService {
             ? `进程已退出（code=${state.code ?? '-'} signal=${state.signal ?? '-'}）`
             : '',
     };
-    await this.waitForHealth(instance.baseURL, 120000, launched);
+    try {
+      const health = await this.waitForHealth(baseURL, READY_TIMEOUT_MS, launched);
+      return { baseURL, version: health.version || '' };
+    } catch (err) {
+      if (child.pid) this._killPid(child.pid);
+      if (this._builtinChild === child) this._builtinChild = null;
+      throw err;
+    }
+  }
+
+  _killPid(pid) {
+    if (!pid) return;
+    try {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  shutdownLaunched() {
+    const child = this._builtinChild;
+    this._builtinChild = null;
+    if (!child) return 0;
+    if (child.pid) this._killPid(child.pid);
+    return 1;
+  }
+
+  _readLogTail(file, maxChars = 1200) {
+    try {
+      const text = fs.readFileSync(file, 'utf8');
+      return text.length > maxChars ? text.slice(-maxChars).trim() : text.trim();
+    } catch {
+      return '';
+    }
   }
 
   async waitForHealth(baseURL, timeoutMs, launched) {
@@ -551,178 +707,36 @@ class ComfyService {
     let lastError = '';
     while (Date.now() < deadline) {
       if (launched && launched.hasExited()) {
-        throw new Error('启动 ComfyUI 失败：' + launched.describeExit());
+        throw new Error('启动内置 ComfyUI 失败：' + launched.describeExit());
       }
       const health = await this.probe(baseURL, 2000);
       if (health.healthy) return health;
       lastError = health.error || '未探测到服务';
-      await sleep(1000);
+      await sleep(800);
     }
-    throw new Error(`等待 ComfyUI 启动超时：${lastError}`);
+    const tail = launched && launched.logPath ? this._readLogTail(launched.logPath) : '';
+    throw new Error(`等待内置 ComfyUI 启动超时：${lastError}${tail ? '\n' + tail : ''}`);
   }
 
-  execFileAsync(file, args, timeoutMs = 10000) {
-    return new Promise((resolve, reject) => {
-      execFile(file, args, { timeout: timeoutMs, windowsHide: true }, (err, stdout, stderr) => {
-        if (err) reject(new Error(String(stderr || err.message || err).trim()));
-        else resolve(String(stdout || '').trim());
-      });
-    });
-  }
-
-  async queryDesktopProcesses() {
-    const script = path.join(this.resourcesDir, 'comfy', 'list-comfy-desktop.ps1');
-    const text = await this.execFileAsync('powershell.exe', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      script,
-    ]);
-    const parsed = text ? JSON.parse(text) : [];
-    const rows = Array.isArray(parsed) ? parsed : [parsed];
-    return rows
-      .filter((row) => row && Number.isFinite(Number(row.ProcessId)))
-      .map((row) => ({
-        pid: Number(row.ProcessId),
-        executable: typeof row.ExecutablePath === 'string' ? row.ExecutablePath : '',
-      }));
-  }
-
-  async queryPythonProcesses() {
-    const script = path.join(this.resourcesDir, 'comfy', 'list-python.ps1');
-    const text = await this.execFileAsync('powershell.exe', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      script,
-    ]);
-    const parsed = text ? JSON.parse(text) : [];
-    const rows = Array.isArray(parsed) ? parsed : [parsed];
-    return rows
-      .filter((row) => row && Number.isFinite(Number(row.ProcessId)))
-      .map((row) => ({
-        pid: Number(row.ProcessId),
-        commandLine: typeof row.CommandLine === 'string' ? row.CommandLine : '',
-        executable: typeof row.ExecutablePath === 'string' ? row.ExecutablePath : '',
-      }));
-  }
-
-  async closeDesktop(desktopRows) {
-    const script = path.join(this.resourcesDir, 'comfy', 'close-comfy-windows.ps1');
-    try {
-      await this.execFileAsync('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        script,
-        '-ProcessIds',
-        desktopRows.map((row) => row.pid).join(','),
-      ]);
-    } catch {
-      /* 继续等待进程退出 */
+  loadBuiltinGraph() {
+    if (this._builtinGraph) return this._builtinGraph;
+    const data = readJsonSafe(this.builtinWorkflowPath, null);
+    if (!looksLikeApiGraph(data)) {
+      throw new Error('软件内置工作流文件缺失或损坏');
     }
-    const deadline = Date.now() + 30000;
-    while (Date.now() < deadline) {
-      const desktop = await this.queryDesktopProcesses().catch(() => []);
-      if (desktop.length === 0) {
-        // 等待对应的 python 后端退出
-        for (let i = 0; i < 20; i += 1) {
-          const py = await this.queryPythonProcesses().catch(() => []);
-          const comfy = py.filter((row) => /ComfyUI[\\/]main\.py/i.test(row.commandLine || ''));
-          if (comfy.length === 0) return true;
-          await sleep(500);
-        }
-        return false;
-      }
-      await sleep(500);
-    }
-    return false;
+    this._builtinGraph = data;
+    return data;
   }
 
-  async findDesktopExe() {
-    const cacheFile = path.join(this.runtimeDir, 'comfy-desktop-exe.txt');
-    let cached = '';
-    try {
-      cached = fs.readFileSync(cacheFile, 'utf8').trim();
-    } catch {
-      cached = '';
-    }
-    const rows = await this.queryDesktopProcesses().catch(() => []);
-    const running = rows.find((row) => row.executable && fs.existsSync(row.executable));
-    if (running) {
-      this.rememberDesktopExe(running.executable);
-      return running.executable;
-    }
-    const candidates = [
-      cached,
-      'D:\\ComfyUI\\Comfy Desktop\\Comfy Desktop.exe',
-      process.env.LOCALAPPDATA
-        ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Comfy Desktop', 'Comfy Desktop.exe')
-        : '',
-      process.env.ProgramFiles
-        ? path.join(process.env.ProgramFiles, 'Comfy Desktop', 'Comfy Desktop.exe')
-        : '',
-    ].filter((item) => typeof item === 'string' && item !== '');
-    const found = candidates.find((item) => fs.existsSync(item));
-    if (found) {
-      this.rememberDesktopExe(found);
-      return found;
-    }
-    throw new Error('找不到 ComfyUI 桌面端程序（Comfy Desktop.exe），请先手动打开一次桌面端');
-  }
-
-  rememberDesktopExe(executable) {
-    try {
-      fs.mkdirSync(this.runtimeDir, { recursive: true });
-      fs.writeFileSync(path.join(this.runtimeDir, 'comfy-desktop-exe.txt'), executable);
-    } catch {
-      /* ignore */
-    }
-  }
-
-  writeDesktopAutoLaunch(installationId) {
-    const file = path.join(this.desktopDir, 'settings.json');
-    const data = readJsonSafe(file, {});
-    const obj = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
-    obj.autoLaunchOnStartup = installationId;
-    writeJsonAtomic(file, obj);
-  }
-
-  writeDesktopLastSession(installationId) {
-    const file = path.join(this.desktopDir, 'last-session.json');
-    writeJsonAtomic(file, { kind: 'instance', installationId });
-  }
-
-  launchDesktopApp(executable) {
-    const env = { ...process.env };
-    delete env.ELECTRON_RUN_AS_NODE;
-    const child = spawn(executable, [], {
-      cwd: path.dirname(executable),
-      env,
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
-    });
-    let state = null;
-    child.once('error', (error) => {
-      state = { error };
-    });
-    child.once('exit', (code, signal) => {
-      state = { code, signal };
-    });
-    child.unref && child.unref();
+  builtinWorkflowEntry() {
+    const graph = this.loadBuiltinGraph();
     return {
-      hasExited: () => state !== null,
-      describeExit: () =>
-        state && state.error
-          ? `无法启动进程：${state.error.message || state.error}`
-          : `进程已退出（code=${state.code ?? '-'} signal=${state.signal ?? '-'}）`,
+      id: 'builtin',
+      name: BUILTIN_WORKFLOW_LABEL,
+      source: 'builtin',
+      builtin: true,
+      graph,
+      ...analyzeGraph(graph),
     };
   }
 
@@ -745,144 +759,120 @@ class ComfyService {
     return {};
   }
 
-  async listWorkflows(params) {
-    const payload = params && typeof params === 'object' ? params : {};
-    const instance = this.discover();
-    if (!instance) {
-      throw new Error('未检测到名字含 Krea 的 ComfyUI 实例，请先手动配置 ComfyUI 地址或安装目录');
-    }
-    const health = await this.probe(instance.baseURL, 1500);
-    if (!health.healthy) {
-      throw new Error('ComfyUI 尚未连接，请先点击“启动 / 连接”');
-    }
-    const graphMap = new Map();
-    const list = [];
-    const add = (id, name, source, graph) => {
-      if (!graph || !isKrea2Graph(graph)) return;
-      if (graphMap.has(id)) return;
-      graphMap.set(id, { id, name, source, graph });
-      list.push({ id, name, source });
-    };
-    const baseURL = instance.baseURL;
-    const objectInfo = await this.getObjectInfo(baseURL);
-    // 1) 当前桌面端画布草稿
-    if (instance.source === 'desktop') {
-      try {
-        const drafts = readCanvasDrafts(instance.id, this.desktopDir).slice(0, 8);
-        let canvasIndex = 0;
-        for (const draft of drafts) {
-          let graph = null;
-          try {
-            graph = uiGraphToApi(draft.graph, objectInfo);
-          } catch {
-            graph = null;
-          }
-          if (!graph || !isKrea2Graph(graph)) continue;
-          canvasIndex += 1;
-          const name = draft.name ? `画布：${draft.name}` : `当前桌面端画布 ${canvasIndex}`;
-          add(`draft:${draft.id}`, name, 'draft', graph);
-        }
-      } catch {
-        /* 读取本地草稿失败不影响其他来源 */
-      }
-    }
-    // 2) ComfyUI 保存的 user workflow
-    if (payload.includeSaved !== false) {
-      try {
-        const res = await fetch(joinUrl(baseURL, '/userdata?dir=workflows'), {
-          signal: AbortSignal.timeout(8000),
-        });
-        if (res.ok) {
-          const names = await res.json();
-          if (Array.isArray(names)) {
-            let fetched = 0;
-            for (const rawName of names.slice(0, 60)) {
-              const name = String(rawName || '');
-              if (!name) continue;
-              fetched += 1;
-              if (fetched > 40) break;
-              try {
-                const wfRes = await fetch(
-                  joinUrl(baseURL, '/userdata/workflows%2F' + encodeURIComponent(name)),
-                  { signal: AbortSignal.timeout(8000) }
-                );
-                if (!wfRes.ok) continue;
-                const wfData = await wfRes.json();
-                let graph = null;
-                if (looksLikeApiGraph(wfData)) {
-                  graph = wfData;
-                } else {
-                  graph = uiGraphToApi(wfData, objectInfo);
-                }
-                if (!graph || !isKrea2Graph(graph)) continue;
-                const cleanName = name.replace(/\.json$/i, '');
-                add(`user:${name}`, cleanName, 'user', graph);
-              } catch {
-                /* 单个工作流读取失败时跳过 */
-              }
-            }
-          }
-        }
-      } catch {
-        /* 旧版本不支持 /userdata 时跳过 */
-      }
-    }
-    // 3) 最近一次成功的 Krea2 历史
-    try {
-      const res = await fetch(joinUrl(baseURL, '/history?max_items=6'), {
-        signal: AbortSignal.timeout(8000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const records = Object.values(data || {});
-        for (let i = records.length - 1; i >= 0; i -= 1) {
-          const record = records[i];
-          if (!historyRecordSucceeded(record)) continue;
-          const graph = workflowFromHistoryRecord(record);
-          if (!graph || !isKrea2Graph(graph)) continue;
-          add('history', '最近一次生成（历史工作流）', 'history', JSON.parse(JSON.stringify(graph)));
-          break;
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-    // 4) 内置工作流兜底
-    try {
-      const bundled = readJsonSafe(
-        path.join(this.resourcesDir, 'comfy', 'krea2-workflow.json'),
-        null
-      );
-      const graph = bundled && bundled.prompt ? bundled.prompt : bundled;
-      if (graph) add('bundled', '内置 Krea2 工作流（默认）', 'bundled', JSON.parse(JSON.stringify(graph)));
-    } catch {
-      /* ignore */
-    }
-    this.workflowGraphs = graphMap;
-    this.workflowBase = baseURL;
-    if (this.workflowGraphs.size === 0) {
-      throw new Error('没有检测到可用的 Krea2 工作流（需要包含 Krea 的 UNETLoader 和 KSampler）');
-    }
-    const defaultId =
-      (list.find((item) => item.source === 'draft') || list[0]).id || '';
+  _workflowPublic(entry) {
     return {
-      instance: this.publicInstance(instance),
-      workflows: list,
-      defaultId,
-      ratios: KREA2_RATIOS,
-      defaultRatio: 'vertical',
-      defaultSize: '1280x720',
+      id: entry.id,
+      name: entry.name,
+      source: entry.source,
+      builtin: !!entry.builtin,
+      hasSampler: !!entry.hasSampler,
+      hasPositive: !!entry.hasPositive,
+      hasNegative: !!entry.hasNegative,
+      hasSeed: !!entry.hasSeed,
+      hasResolution: !!entry.hasResolution,
     };
   }
 
-  async resolveWorkflowGraph(workflowId, baseURL, instance) {
-    if (!this.workflowGraphs || this.workflowBase !== baseURL) {
-      await this.listWorkflows({ includeSaved: true });
+  async listWorkflows() {
+    const defaults = {
+      ratios: RESOLUTION_RATIOS,
+      defaultRatio: DEFAULT_RATIO_ID,
+      defaultSize: DEFAULT_SIZE_KEY,
+    };
+    if (this.mode() === 'builtin') {
+      const entry = this.builtinWorkflowEntry();
+      return {
+        edition: this.edition,
+        mode: 'builtin',
+        instance: null,
+        workflows: [this._workflowPublic(entry)],
+        defaultId: 'builtin',
+        ...defaults,
+      };
     }
-    let entry = this.workflowGraphs ? this.workflowGraphs.get(String(workflowId)) : null;
+    const baseURL = this.externalBaseURL;
+    const health = await this.probe(baseURL, 2500);
+    if (!health.healthy) {
+      throw new Error(`外部 ComfyUI 未连接：${baseURL}（${health.error || '连接失败'}）`);
+    }
+    const graphMap = new Map();
+    const list = [];
+    let objectInfo = null;
+    try {
+      const res = await fetch(joinUrl(baseURL, '/userdata?dir=workflows'), {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) throw new Error(`读取工作流文件夹失败（HTTP ${res.status}）`);
+      const names = await res.json();
+      if (!Array.isArray(names)) throw new Error('外部 ComfyUI 返回的工作流列表格式不正确');
+      const files = names
+        .map((value) => String(value || ''))
+        .filter((name) => name && /\.json$/i.test(name))
+        .slice(0, MAX_WORKFLOW_FILES);
+      let fetched = 0;
+      for (const name of files) {
+        if (fetched >= MAX_WORKFLOW_READS) break;
+        fetched += 1;
+        try {
+          const wfRes = await fetch(
+            joinUrl(baseURL, '/userdata/workflows%2F' + encodeURIComponent(name)),
+            { signal: AbortSignal.timeout(8000) }
+          );
+          if (!wfRes.ok) continue;
+          const wfData = await wfRes.json();
+          let graph = null;
+          if (looksLikeApiGraph(wfData)) {
+            graph = wfData;
+          } else {
+            if (!objectInfo) objectInfo = await this.getObjectInfo(baseURL);
+            graph = uiGraphToApi(wfData, objectInfo);
+          }
+          if (!graph || !looksLikeApiGraph(graph)) continue;
+          const flags = analyzeGraph(graph);
+          if (!flags.hasSampler) continue;
+          const id = `user:${name}`;
+          if (graphMap.has(id)) continue;
+          const entry = {
+            id,
+            name: name.replace(/\.json$/i, ''),
+            source: 'user',
+            builtin: false,
+            graph,
+            ...flags,
+          };
+          graphMap.set(id, entry);
+          list.push(this._workflowPublic(entry));
+        } catch {
+          /* 单个工作流解析失败时跳过 */
+        }
+      }
+    } catch (err) {
+      throw new Error(
+        '读取外部 ComfyUI 工作流文件夹失败：' + (err && err.message ? err.message : String(err))
+      );
+    }
+    this.workflowGraphs = graphMap;
+    this.workflowBase = baseURL;
+    return {
+      edition: this.edition,
+      mode: 'external',
+      instance: { id: 'external', label: '外部 ComfyUI', baseURL },
+      workflows: list,
+      defaultId: (list[0] && list[0].id) || '',
+      ...defaults,
+    };
+  }
+
+  async resolveWorkflowGraph(workflowId, baseURL, mode) {
+    if (mode === 'builtin') return this.builtinWorkflowEntry();
+    const id = String(workflowId || '');
+    if (!this.workflowGraphs || this.workflowBase !== baseURL) {
+      await this.listWorkflows();
+    }
+    let entry = this.workflowGraphs ? this.workflowGraphs.get(id) : null;
     if (!entry) {
-      await this.listWorkflows({ includeSaved: true });
-      entry = this.workflowGraphs ? this.workflowGraphs.get(String(workflowId)) : null;
+      await this.listWorkflows();
+      entry = this.workflowGraphs ? this.workflowGraphs.get(id) : null;
     }
     if (!entry) throw new Error('选择的工作流已不存在，请刷新工作流列表后重试');
     return entry;
@@ -891,34 +881,33 @@ class ComfyService {
   async generate(payload) {
     if (this.active) throw new Error('已有图片正在生成，请先等待完成或点击取消');
     const input = payload && typeof payload === 'object' ? payload : {};
-    const instance = this.discover();
-    if (!instance) {
-      throw new Error('未检测到名字含 Krea 的 ComfyUI 实例，请先手动配置');
+    const mode = this.mode();
+    let prepared;
+    try {
+      prepared = await this.prepare();
+    } catch (err) {
+      throw new Error((err && err.message) || 'ComfyUI 尚未就绪');
     }
-    const health = await this.probe(instance.baseURL, 1500);
-    if (!health.healthy) throw new Error('ComfyUI 尚未连接，请先启动或连接实例');
+    const baseURL = prepared.baseURL;
     const prompt = String(input.prompt || '').slice(0, MAX_PROMPT_CHARS);
     const negativePrompt = String(input.negativePrompt || '').slice(0, MAX_PROMPT_CHARS);
-    const workflowId = String(input.workflowId || '');
+    const workflowId = mode === 'builtin' ? 'builtin' : String(input.workflowId || '');
     if (!workflowId) throw new Error('请先选择工作流');
-    const ratioId = String(input.ratioId || 'vertical');
-    const ratio = KREA2_RATIOS.find((item) => item.id === ratioId);
-    if (!ratio) throw new Error('分辨率比例无效');
-    const sizeKey = input.sizeKey ? String(input.sizeKey) : '';
-    const size =
-      ratio.sizes.find((item) => item.key === sizeKey) ||
-      ratio.sizes[ratio.sizes.length - 1];
-    const entry = await this.resolveWorkflowGraph(workflowId, instance.baseURL, instance);
+    const { ratio, size } = resolveResolution(
+      String(input.ratioId || DEFAULT_RATIO_ID),
+      input.sizeKey ? String(input.sizeKey) : ''
+    );
+    const entry = await this.resolveWorkflowGraph(workflowId, baseURL, mode);
     const graph = JSON.parse(JSON.stringify(entry.graph));
     const seed = crypto.randomBytes(4).readUInt32BE(0);
-    injectKrea2Inputs(graph, { prompt, negativePrompt, seed });
-    applyKrea2Resolution(graph, size.width, size.height);
+    injectPromptInputs(graph, { prompt, negativePrompt, seed });
+    applyResolution(graph, ratio, size);
     const controller = new AbortController();
-    const job = { controller, promptId: '', baseURL: instance.baseURL, cancelled: false };
+    const job = { controller, promptId: '', baseURL, cancelled: false };
     this.active = job;
     const startedAt = Date.now();
     try {
-      const submit = await fetch(joinUrl(instance.baseURL, '/prompt'), {
+      const submit = await fetch(joinUrl(baseURL, '/prompt'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt: graph }),
@@ -943,7 +932,7 @@ class ComfyService {
         if (controller.signal.aborted) throw new Error('已取消生成');
         await sleep(POLL_INTERVAL_MS);
         if (controller.signal.aborted) throw new Error('已取消生成');
-        const histRes = await fetch(joinUrl(instance.baseURL, '/history/' + encodeURIComponent(promptId)), {
+        const histRes = await fetch(joinUrl(baseURL, '/history/' + encodeURIComponent(promptId)), {
           signal: controller.signal,
         });
         if (!histRes.ok) continue;
@@ -971,7 +960,7 @@ class ComfyService {
         subfolder: output.subfolder || '',
         type: output.type || 'output',
       });
-      const viewRes = await fetch(joinUrl(instance.baseURL, '/view?' + query.toString()), {
+      const viewRes = await fetch(joinUrl(baseURL, '/view?' + query.toString()), {
         signal: controller.signal,
       });
       if (!viewRes.ok) throw new Error(`下载生成结果失败（HTTP ${viewRes.status}）`);
@@ -998,16 +987,15 @@ class ComfyService {
         seed,
         workflowId,
         workflowName: entry.name,
+        mode,
         elapsedMs: Date.now() - startedAt,
         createdAt: Date.now(),
         bytes: bytes.length,
+        savedGallery: false,
+        adopted: null,
       };
       this.results.set(id, meta);
-      try {
-        writeJsonAtomic(path.join(this.resultDir, id + '.json'), meta);
-      } catch {
-        /* sidecar 写失败不影响当前会话 */
-      }
+      this._persistResultMeta(meta);
       return { result: meta };
     } catch (err) {
       if (err && err.name === 'AbortError') throw new Error('已取消生成');
@@ -1071,15 +1059,156 @@ class ComfyService {
     return { meta, filePath };
   }
 
+  async _findGalleryCopy(meta) {
+    if (!meta) return '';
+    if (
+      typeof meta.galleryName === 'string' &&
+      meta.galleryName &&
+      path.basename(meta.galleryName) === meta.galleryName &&
+      fs.existsSync(path.join(this.galleryDir, meta.galleryName))
+    ) {
+      return meta.galleryName;
+    }
+    return '';
+  }
+
+  _forgetGalleryFile(name) {
+    if (!name) return;
+    for (const meta of this.results.values()) {
+      if (meta && meta.galleryName === name) {
+        meta.savedGallery = false;
+        delete meta.galleryName;
+        delete meta.savedGalleryAt;
+        this._persistResultMeta(meta);
+      }
+    }
+  }
+
+  _applyGalleryRenames(renamed) {
+    if (!Array.isArray(renamed) || !renamed.length) return;
+    const map = new Map();
+    for (const item of renamed) {
+      if (item && item.from && item.to) map.set(item.from, item.to);
+    }
+    if (!map.size) return;
+    for (const meta of this.results.values()) {
+      if (meta && meta.galleryName && map.has(meta.galleryName)) {
+        meta.galleryName = map.get(meta.galleryName);
+        meta.savedGallery = true;
+        this._persistResultMeta(meta);
+      }
+    }
+  }
+
+  handleGalleryRemoved(names) {
+    if (!Array.isArray(names)) return;
+    for (const name of names) this._forgetGalleryFile(name);
+  }
+
+  handleGalleryRenamed(renamed) {
+    this._applyGalleryRenames(renamed);
+  }
+
+  async _ensureGallerySaved(meta, filePath) {
+    let name = await this._findGalleryCopy(meta);
+    if (name) {
+      if (meta.galleryName !== name || meta.savedGallery !== true) {
+        meta.galleryName = name;
+        meta.savedGallery = true;
+        if (!meta.savedGalleryAt) meta.savedGalleryAt = Date.now();
+        this.results.set(meta.id, meta);
+        this._persistResultMeta(meta);
+      }
+      return name;
+    }
+    const bytes = await fs.promises.readFile(filePath);
+    const saved = await saveGalleryImage(bytes, this.galleryDir);
+    meta.savedGallery = true;
+    meta.savedGalleryAt = Date.now();
+    meta.galleryName = saved.name;
+    this.results.set(meta.id, meta);
+    this._persistResultMeta(meta);
+    return saved.name;
+  }
+
   async saveToGallery(id) {
     const { meta, filePath } = await this.findResult(id);
     const bytes = await fs.promises.readFile(filePath);
     const saved = await saveGalleryImage(bytes, this.galleryDir);
-    return { ...saved, result: meta };
+    meta.savedGallery = true;
+    meta.savedGalleryAt = Date.now();
+    meta.galleryName = saved.name;
+    this.results.set(meta.id, meta);
+    this._persistResultMeta(meta);
+    return { ...saved, galleryName: saved.name, result: meta };
+  }
+
+  async galleryStatus(id) {
+    const { meta, filePath } = await this.findResult(id);
+    const name = await this._findGalleryCopy(meta);
+    if (name) {
+      if (meta.galleryName !== name || meta.savedGallery !== true) {
+        meta.galleryName = name;
+        meta.savedGallery = true;
+        if (!meta.savedGalleryAt) meta.savedGalleryAt = Date.now();
+        this.results.set(meta.id, meta);
+        this._persistResultMeta(meta);
+      }
+      return { saved: true, galleryName: name };
+    }
+    if (meta.savedGallery || meta.galleryName) {
+      meta.savedGallery = false;
+      delete meta.galleryName;
+      delete meta.savedGalleryAt;
+      this.results.set(meta.id, meta);
+      this._persistResultMeta(meta);
+    }
+    return { saved: false, galleryName: '' };
+  }
+
+  async removeFromGallery(id) {
+    const { meta } = await this.findResult(id);
+    let name = await this._findGalleryCopy(meta);
+    let removed = false;
+    if (name) {
+      const target = path.join(this.galleryDir, name);
+      if (target.startsWith(this.galleryDir + path.sep)) {
+        try {
+          await fs.promises.unlink(target);
+          removed = true;
+        } catch (err) {
+          if (!err || err.code !== 'ENOENT') throw err;
+        }
+      }
+      try {
+        const result = await renumberGallery(this.galleryDir);
+        this._applyGalleryRenames(result.renamed);
+      } catch {
+        /* 重命名失败不影响移除结果 */
+      }
+    }
+    this._forgetGalleryFile(meta.galleryName || name);
+    return { removed, galleryName: name || '' };
   }
 
   async adopt(id) {
     const { meta, filePath } = await this.findResult(id);
+    const existing = meta.adopted;
+    if (
+      existing &&
+      existing.image &&
+      typeof existing.image.file === 'string' &&
+      isSafeMediaName(existing.image.file) &&
+      fs.existsSync(path.join(this.library.mediaDir, existing.image.file))
+    ) {
+      const galleryName = await this._ensureGallerySaved(meta, filePath);
+      return {
+        image: existing.image,
+        cover: existing.cover || { file: existing.image.file, name: existing.image.name },
+        meta,
+        galleryName,
+      };
+    }
     const files = await this.library.importMedia(
       [{ path: filePath, name: meta.filename || meta.file }],
       'image'
@@ -1088,6 +1217,7 @@ class ComfyService {
     const image = files[0];
     let cover = null;
     try {
+      const { nativeImage } = require('electron');
       const full = nativeImage.createFromPath(filePath);
       if (full && !full.isEmpty()) {
         const size = full.getSize();
@@ -1114,7 +1244,11 @@ class ComfyService {
       cover = null;
     }
     if (!cover) cover = { file: image.file, name: image.name };
-    return { image, cover, meta };
+    meta.adopted = { image, cover };
+    this.results.set(meta.id, meta);
+    this._persistResultMeta(meta);
+    const galleryName = await this._ensureGallerySaved(meta, filePath);
+    return { image, cover, meta, galleryName };
   }
 
   async deleteResult(id) {
@@ -1166,4 +1300,9 @@ class ComfyService {
   }
 }
 
-module.exports = { ComfyService, KREA2_RATIOS, sniffImageExtension, saveGalleryImage };
+module.exports = {
+  ComfyService,
+  KREA2_RATIOS: RESOLUTION_RATIOS,
+  sniffImageExtension,
+  saveGalleryImage,
+};

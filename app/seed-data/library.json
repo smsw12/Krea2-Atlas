@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "b7c1e5a2-7d3f-4a55-9e6b-1c2d3e4f5a6b",
+      "title": "精品 32",
+      "prompt": "",
+      "cover": "seed_cover.jpg",
+      "images": [
+        "seed_image.jpg"
+      ],
+      "promptHistory": [],
+      "createdAt": 1797403255793,
+      "updatedAt": 1797403255793
+    }
+  ]
+}

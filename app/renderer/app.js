@@ -37,6 +37,7 @@
     searchInput: $('searchInput'),
     searchClearBtn: $('searchClearBtn'),
     openGalleryBtn: $('openGalleryBtn'),
+    openSettingsBtn: $('openSettingsBtn'),
     dataPath: $('dataPath'),
 
     detailOverlay: $('detailOverlay'),
@@ -52,7 +53,6 @@
     coverPreview: $('coverPreview'),
     coverHoverText: $('coverHoverText'),
     changeCoverBtn: $('changeCoverBtn'),
-    coverFileInput: $('coverFileInput'),
 
     gallery: $('gallery'),
     galleryFileInput: $('galleryFileInput'),
@@ -87,6 +87,39 @@
     lightbox: $('lightbox'),
     lightboxImg: $('lightboxImg'),
     lightboxCloseBtn: $('lightboxCloseBtn'),
+    lightboxPrevBtn: $('lightboxPrevBtn'),
+    lightboxNextBtn: $('lightboxNextBtn'),
+    lightboxCounter: $('lightboxCounter'),
+
+    settingsOverlay: $('settingsOverlay'),
+    settingsBackBtn: $('settingsBackBtn'),
+    settingsTitle: $('settingsTitle'),
+    settingsSubtitle: $('settingsSubtitle'),
+    settingsMainView: $('settingsMainView'),
+    settingsProviderView: $('settingsProviderView'),
+    autoStartInput: $('autoStartInput'),
+    autoLaunchComfyInput: $('autoLaunchComfyInput'),
+    closeToTrayInput: $('closeToTrayInput'),
+    defaultRatioSelect: $('defaultRatioSelect'),
+    defaultSizeSelect: $('defaultSizeSelect'),
+    pinnedNoticeTitle: $('pinnedNoticeTitle'),
+    pinnedNoticeText: $('pinnedNoticeText'),
+    githubLinkBtn: $('githubLinkBtn'),
+    addProviderBtn: $('addProviderBtn'),
+    providerList: $('providerList'),
+    providerEmptyHint: $('providerEmptyHint'),
+    aiProviderConfigTitle: $('aiProviderConfigTitle'),
+    aiProviderConfigDesc: $('aiProviderConfigDesc'),
+    aiProviderLogo: $('aiProviderLogo'),
+    aiProviderLogoImg: $('aiProviderLogoImg'),
+    aiNameInput: $('aiNameInput'),
+    aiBaseUrlInput: $('aiBaseUrlInput'),
+    aiApiKeyInput: $('aiApiKeyInput'),
+    aiSaveBtn: $('aiSaveBtn'),
+    aiProviderBackBtn: $('aiProviderBackBtn'),
+    aiUseBtn: $('aiUseBtn'),
+    aiConfigStatus: $('aiConfigStatus'),
+    aiModelsSummary: $('aiModelsSummary'),
 
     galleryOverlay: $('galleryOverlay'),
     galleryPanel: $('galleryPanel'),
@@ -149,6 +182,20 @@
     gallerySelection: new Set(),
     galleryDeleting: false,
     picker: null,
+    lightbox: null,
+    settings: {
+      autoStart: false,
+      closeToTray: true,
+      autoLaunchComfy: false,
+      defaultRatio: '16:9',
+      defaultSize: '1920x1080',
+    },
+    edition: (api && api.edition) || 'full',
+    settingsBusy: false,
+    settingsView: 'main',
+    ai: null,
+    aiBusy: false,
+    editingProviderId: '',
     openingDetail: false,
   };
 
@@ -757,6 +804,10 @@
 
   function pickCover() {
     if (!state.draft) return;
+    if (!Array.isArray(state.draft.images) || state.draft.images.length === 0) {
+      toast('请先在“图片展示”中添加图片，再从本案例的图片中选择封面', 'warn');
+      return;
+    }
     openGalleryPicker('cover');
   }
 
@@ -1003,11 +1054,23 @@
       name.textContent = img.name || `图片 ${index + 1}`;
 
       tile.append(image, rm, name);
-      tile.addEventListener('click', () => openLightbox(fullUrl));
+      tile.addEventListener('click', () =>
+        openLightbox(
+          draft.images.map((item) => ({
+            url: item.file ? mediaUrl(item.file) : item.url,
+          })),
+          index
+        )
+      );
       tile.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          openLightbox(fullUrl);
+          openLightbox(
+            draft.images.map((item) => ({
+              url: item.file ? mediaUrl(item.file) : item.url,
+            })),
+            index
+          );
         }
       });
       el.gallery.appendChild(tile);
@@ -1036,6 +1099,39 @@
 
   function openGalleryPicker(mode) {
     if (!state.draft) return;
+    if (mode === 'cover') {
+      if (!state.draft.images.length) {
+        toast('请先在“图片展示”中添加图片，再从本案例的图片中选择封面', 'warn');
+        return;
+      }
+      const picker = {
+        mode: 'cover',
+        dir: '',
+        files: [],
+        caseImages: state.draft.images.map((img, index) => ({
+          key: 'case-' + index,
+          index,
+          img,
+        })),
+        selected: new Set(),
+        loading: false,
+        loaded: true,
+        busy: false,
+        error: '',
+      };
+      state.picker = picker;
+      el.pickerTitle.textContent = '选择封面图片';
+      el.pickerHint.textContent =
+        '从当前案例的展示图片中选择一张，选中后进入方形裁剪（建议以人脸为主体）。';
+      el.pickerCount.textContent = `${picker.caseImages.length} 张图片`;
+      el.pickerOtherBtn.hidden = true;
+      el.pickerGrid.replaceChildren();
+      el.pickerSelectedCount.textContent = '已选择 0 张';
+      renderPickerGrid();
+      updatePickerUI();
+      openOverlay(el.pickerOverlay);
+      return;
+    }
     if (!api || !api.galleryList || !api.galleryRead) {
       toast('桌面接口不可用，无法读取画廊', 'error');
       return;
@@ -1055,11 +1151,10 @@
       error: '',
     };
     state.picker = picker;
-    el.pickerTitle.textContent = picker.mode === 'cover' ? '选择封面图片' : '选择展示图片';
+    el.pickerTitle.textContent = '选择展示图片';
+    el.pickerOtherBtn.hidden = false;
     el.pickerHint.textContent =
-      (picker.mode === 'cover'
-        ? '优先从画廊中挑选封面，选中后进入方形裁剪；'
-        : '优先从画廊中挑选展示图片，可一次选择多张；') +
+      '优先从画廊中挑选展示图片，可一次选择多张；' +
       '要使用其他位置的图片，请点击右上角的“其他文件夹”。';
     el.pickerCount.textContent = '读取中…';
     el.pickerGrid.replaceChildren();
@@ -1106,6 +1201,45 @@
     const picker = state.picker;
     if (!picker) return;
     el.pickerGrid.replaceChildren();
+    if (picker.mode === 'cover') {
+      const images = Array.isArray(picker.caseImages) ? picker.caseImages : [];
+      if (!images.length) {
+        const empty = document.createElement('div');
+        empty.className = 'gallery-empty';
+        empty.textContent = '当前案例还没有展示图片，请先添加图片再选择封面。';
+        el.pickerGrid.appendChild(empty);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const entry of images) {
+        const img = entry.img || {};
+        const selected = picker.selected.has(entry.key);
+        const label = img.name || `图片 ${entry.index + 1}`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'gallery-photo selecting' + (selected ? ' is-selected' : '');
+        btn.dataset.galleryName = entry.key;
+        btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+        btn.title = selected ? `取消选择 ${label}` : `选择 ${label}`;
+        const image = document.createElement('img');
+        image.src = img.file ? mediaThumbUrl(img.file) : img.url;
+        image.alt = label;
+        image.loading = 'lazy';
+        image.decoding = 'async';
+        image.draggable = false;
+        const check = document.createElement('span');
+        check.className = 'gallery-check';
+        check.setAttribute('aria-hidden', 'true');
+        const name = document.createElement('span');
+        name.className = 'gallery-photo-name';
+        name.textContent = label;
+        btn.append(image, check, name);
+        btn.addEventListener('click', () => togglePickerSelection(entry.key));
+        frag.appendChild(btn);
+      }
+      el.pickerGrid.appendChild(frag);
+      return;
+    }
     if (picker.loading && !picker.loaded) {
       const empty = document.createElement('div');
       empty.className = 'gallery-empty';
@@ -1188,8 +1322,9 @@
     const picker = state.picker;
     if (!picker) return;
     const count = picker.selected.size;
+    const total = picker.mode === 'cover' ? (picker.caseImages || []).length : picker.files.length;
     el.pickerCount.textContent =
-      picker.loading && !picker.loaded ? '读取中…' : `${picker.files.length} 张图片`;
+      picker.loading && !picker.loaded ? '读取中…' : `${total} 张图片`;
     el.pickerSelectedCount.textContent = `已选择 ${count} 张`;
     el.pickerConfirmBtn.disabled = picker.loading || picker.busy || count === 0;
     el.pickerConfirmBtn.textContent = picker.busy
@@ -1217,13 +1352,10 @@
 
   function pickOtherFolder() {
     const picker = state.picker;
-    if (!picker || picker.busy) return;
+    if (!picker || picker.busy || picker.mode === 'cover') return;
     const mode = picker.mode;
     closeGalleryPicker(true);
-    if (mode === 'cover') {
-      el.coverFileInput.value = '';
-      el.coverFileInput.click();
-    } else {
+    if (mode === 'image') {
       el.galleryFileInput.value = '';
       el.galleryFileInput.click();
     }
@@ -1250,25 +1382,38 @@
       toast('请先选择图片', 'warn');
       return;
     }
-    if (!api || (!api.galleryImport && !api.galleryRead)) {
-      toast('桌面接口不可用，无法读取画廊图片', 'error');
-      return;
-    }
     const mode = picker.mode;
     picker.busy = true;
     updatePickerUI();
     try {
       if (mode === 'cover') {
-        if (!api.galleryRead) throw new Error('桌面接口不可用，无法读取画廊图片');
-        const res = await api.galleryRead([names[0]]);
-        if (!res || !res.ok) throw new Error((res && res.error) || '读取画廊图片失败');
-        const item = Array.isArray(res.items) ? res.items[0] : null;
-        if (!item) throw new Error('读取画廊图片失败');
-        const file = dataUrlToFile(item.dataUrl, item.name || names[0], item.mime);
+        const entry = (picker.caseImages || []).find((x) => x.key === names[0]);
+        if (!entry || !entry.img) throw new Error('选择的案例图片不存在');
+        const img = entry.img;
+        let file = null;
+        if (img.blob instanceof Blob) {
+          file = new File([img.blob], img.name || '封面.jpg', {
+            type: img.blob.type || 'image/jpeg',
+          });
+        } else if (img.file) {
+          if (!api || !api.mediaRead) throw new Error('桌面接口不可用，无法读取案例图片');
+          const res = await api.mediaRead(img.file);
+          if (!res || !res.ok) throw new Error((res && res.error) || '读取案例图片失败');
+          file = dataUrlToFile(res.dataUrl, res.name || img.file, res.mime);
+        } else if (img.url) {
+          const blob = await (await fetch(img.url)).blob();
+          file = new File([blob], img.name || '封面.jpg', {
+            type: blob.type || 'image/jpeg',
+          });
+        }
+        if (!file) throw new Error('无法读取这张案例图片');
         if (state.picker !== picker || !state.draft) return;
         closeGalleryPicker(true);
         startCropFromFile(file);
         return;
+      }
+      if (!api || (!api.galleryImport && !api.galleryRead)) {
+        throw new Error('桌面接口不可用，无法读取画廊图片');
       }
       if (api.galleryImport) {
         const res = await api.galleryImport(names);
@@ -1289,14 +1434,17 @@
         dataUrlToFile(item.dataUrl, item.name || `图片${index + 1}`, item.mime)
       );
       closeGalleryPicker(true);
-      if (mode === 'cover') startCropFromFile(files[0]);
-      else addImages(files);
+      addImages(files);
     } catch (err) {
       if (state.picker === picker) {
         picker.busy = false;
         updatePickerUI();
       }
-      toast('读取画廊图片失败：' + (err && err.message ? err.message : err), 'error');
+      toast(
+        (mode === 'cover' ? '读取案例图片失败：' : '读取画廊图片失败：') +
+          (err && err.message ? err.message : err),
+        'error'
+      );
     }
   }
 
@@ -1389,15 +1537,163 @@
     syncDirty();
   }
 
-  function openLightbox(url) {
-    if (!url) return;
-    el.lightboxImg.src = url;
+  const LIGHTBOX_MIN_SCALE = 0.5;
+  const LIGHTBOX_MAX_SCALE = 6;
+
+  function clampLightboxScale(value) {
+    return Math.min(LIGHTBOX_MAX_SCALE, Math.max(LIGHTBOX_MIN_SCALE, value));
+  }
+
+  function clampLightboxPan(lb, x, y) {
+    const img = el.lightboxImg;
+    if (!lb || !img) return { x: 0, y: 0 };
+    const boxW = img.clientWidth || 0;
+    const boxH = img.clientHeight || 0;
+    const viewW = el.lightbox.clientWidth || window.innerWidth;
+    const viewH = el.lightbox.clientHeight || window.innerHeight;
+    const pad = 30;
+    const limitX = Math.max(0, (boxW * lb.scale - Math.max(0, viewW - pad * 2)) / 2);
+    const limitY = Math.max(0, (boxH * lb.scale - Math.max(0, viewH - pad * 2)) / 2);
+    return {
+      x: Math.min(limitX, Math.max(-limitX, x)),
+      y: Math.min(limitY, Math.max(-limitY, y)),
+    };
+  }
+
+  function updateLightboxView() {
+    const lb = state.lightbox;
+    if (!lb) return;
+    const pan = clampLightboxPan(lb, lb.offsetX || 0, lb.offsetY || 0);
+    lb.offsetX = pan.x;
+    lb.offsetY = pan.y;
+    el.lightboxImg.style.transform = `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${lb.scale})`;
+    el.lightbox.classList.toggle('can-pan', lb.scale > 1);
+    if (el.lightboxPrevBtn) el.lightboxPrevBtn.disabled = lb.index <= 0;
+    if (el.lightboxNextBtn) el.lightboxNextBtn.disabled = lb.index >= lb.list.length - 1;
+    if (el.lightboxCounter) {
+      el.lightboxCounter.textContent = `${lb.index + 1} / ${lb.list.length}`;
+    }
+    el.lightbox.classList.toggle('can-prev', lb.index > 0);
+    el.lightbox.classList.toggle('can-next', lb.index < lb.list.length - 1);
+  }
+
+  function openLightbox(input, index = 0, onChange = null) {
+    let list = [];
+    let start = Number(index) || 0;
+    if (Array.isArray(input)) {
+      list = input
+        .map((entry) => (typeof entry === 'string' ? { url: entry } : entry && entry.url ? entry : null))
+        .filter(Boolean);
+    } else if (input && typeof input === 'object' && input.url) {
+      list = [input];
+      start = 0;
+    } else if (typeof input === 'string' && input) {
+      list = [{ url: input }];
+      start = 0;
+    }
+    if (!list.length) return;
+    start = Math.min(list.length - 1, Math.max(0, start));
+    state.lightbox = {
+      list,
+      index: start,
+      scale: 1,
+      offsetX: 0,
+      offsetY: 0,
+      dragging: null,
+      onChange: typeof onChange === 'function' ? onChange : null,
+    };
+    el.lightboxImg.src = list[start].url;
+    updateLightboxView();
     el.lightbox.classList.add('open');
   }
 
   function closeLightbox() {
-    el.lightbox.classList.remove('open');
+    state.lightbox = null;
+    el.lightbox.classList.remove('open', 'can-prev', 'can-next', 'can-pan', 'dragging');
     el.lightboxImg.removeAttribute('src');
+    el.lightboxImg.style.transform = '';
+  }
+
+  function stepLightbox(delta) {
+    const lb = state.lightbox;
+    if (!lb) return;
+    const next = lb.index + delta;
+    if (next < 0 || next >= lb.list.length) return;
+    lb.index = next;
+    lb.scale = 1;
+    lb.offsetX = 0;
+    lb.offsetY = 0;
+    lb.dragging = null;
+    el.lightbox.classList.remove('dragging');
+    el.lightboxImg.src = lb.list[next].url;
+    updateLightboxView();
+    if (lb.onChange) {
+      try {
+        lb.onChange(next, lb.list[next]);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function zoomLightbox(deltaY, clientX, clientY) {
+    const lb = state.lightbox;
+    if (!lb) return;
+    const factor = deltaY < 0 ? 1.12 : 1 / 1.12;
+    const nextScale = clampLightboxScale(lb.scale * factor);
+    if (nextScale === lb.scale) return;
+    const rect = el.lightbox.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const px = typeof clientX === 'number' ? clientX - cx : 0;
+    const py = typeof clientY === 'number' ? clientY - cy : 0;
+    const ratio = nextScale / lb.scale;
+    lb.offsetX = px - (px - (lb.offsetX || 0)) * ratio;
+    lb.offsetY = py - (py - (lb.offsetY || 0)) * ratio;
+    lb.scale = nextScale;
+    updateLightboxView();
+  }
+
+  function startLightboxDrag(e) {
+    const lb = state.lightbox;
+    if (!lb || e.button !== 0 || e.target !== el.lightboxImg || lb.scale <= 1) return;
+    e.preventDefault();
+    lb.dragging = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      offsetX: lb.offsetX || 0,
+      offsetY: lb.offsetY || 0,
+    };
+    el.lightbox.classList.add('dragging');
+    try {
+      el.lightboxImg.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function moveLightboxDrag(e) {
+    const lb = state.lightbox;
+    if (!lb || !lb.dragging || e.pointerId !== lb.dragging.pointerId) return;
+    e.preventDefault();
+    const drag = lb.dragging;
+    lb.offsetX = drag.offsetX + (e.clientX - drag.startX);
+    lb.offsetY = drag.offsetY + (e.clientY - drag.startY);
+    updateLightboxView();
+  }
+
+  function endLightboxDrag(e) {
+    const lb = state.lightbox;
+    if (!lb || !lb.dragging) return;
+    if (e && e.pointerId !== lb.dragging.pointerId) return;
+    try {
+      if (e) el.lightboxImg.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    lb.dragging = null;
+    el.lightbox.classList.remove('dragging');
   }
 
   /* ───────── 画廊页 ───────── */
@@ -1517,7 +1813,11 @@
       if (deleteMode) {
         btn.addEventListener('click', () => toggleGallerySelection(file.name));
       } else {
-        btn.addEventListener('click', () => openLightbox(galleryMediaUrl(file.name)));
+        btn.addEventListener('click', () => {
+          const list = files.map((entry) => ({ url: galleryMediaUrl(entry.name) }));
+          const idx = files.findIndex((entry) => entry.name === file.name);
+          openLightbox(list, Math.max(0, idx));
+        });
       }
       frag.appendChild(btn);
     }
@@ -1900,6 +2200,456 @@
     if (resolve) resolve(value);
   }
 
+  /* ───────── 设置页 ───────── */
+
+  function resolutionRatios() {
+    return api && Array.isArray(api.ratios) ? api.ratios : [];
+  }
+
+  function findResolutionRatio(ratioId) {
+    const ratios = resolutionRatios();
+    return ratios.find((r) => r.id === ratioId) || ratios[0] || null;
+  }
+
+  function sizeTierOf(sizeKey) {
+    for (const ratio of resolutionRatios()) {
+      const size = (ratio.sizes || []).find((s) => s.key === sizeKey);
+      if (size) return size.tier || '';
+    }
+    return '';
+  }
+
+  function fillDefaultRatioOptions() {
+    if (!el.defaultRatioSelect) return;
+    const ratios = resolutionRatios();
+    el.defaultRatioSelect.replaceChildren();
+    for (const ratio of ratios) {
+      const opt = document.createElement('option');
+      opt.value = ratio.id;
+      opt.textContent = ratio.label;
+      el.defaultRatioSelect.appendChild(opt);
+    }
+  }
+
+  function fillDefaultSizeOptions(ratioId, preferredSizeKey) {
+    if (!el.defaultSizeSelect) return '';
+    const ratio = findResolutionRatio(ratioId);
+    el.defaultSizeSelect.replaceChildren();
+    const sizes = (ratio && ratio.sizes) || [];
+    for (const size of sizes) {
+      const opt = document.createElement('option');
+      opt.value = size.key;
+      opt.textContent = `${size.width} × ${size.height}`;
+      el.defaultSizeSelect.appendChild(opt);
+    }
+    const keys = sizes.map((s) => s.key);
+    if (preferredSizeKey && keys.includes(preferredSizeKey)) return preferredSizeKey;
+    const tier = sizeTierOf(preferredSizeKey);
+    const sameTier = sizes.find((s) => s.tier === tier);
+    return (sameTier && sameTier.key) || keys[0] || '';
+  }
+
+  function updateSettingsUI() {
+    if (el.autoStartInput) el.autoStartInput.checked = state.settings.autoStart === true;
+    if (el.autoLaunchComfyInput) el.autoLaunchComfyInput.checked = state.settings.autoLaunchComfy === true;
+    if (el.closeToTrayInput) el.closeToTrayInput.checked = state.settings.closeToTray !== false;
+    if (el.defaultRatioSelect) {
+      if (!el.defaultRatioSelect.options.length) fillDefaultRatioOptions();
+      const ratio = findResolutionRatio(state.settings.defaultRatio);
+      if (ratio) el.defaultRatioSelect.value = ratio.id;
+      if (el.defaultSizeSelect) {
+        const sizes = (ratio && ratio.sizes) || [];
+        const pick = fillDefaultSizeOptions(ratio ? ratio.id : '', state.settings.defaultSize);
+        if (sizes.some((s) => s.key === pick)) el.defaultSizeSelect.value = pick;
+      }
+    }
+  }
+
+  function settingsFromResult(settings) {
+    return {
+      autoStart: settings.autoStart === true,
+      closeToTray: settings.closeToTray !== false,
+      autoLaunchComfy: settings.autoLaunchComfy === true,
+      defaultRatio: settings.defaultRatio || state.settings.defaultRatio,
+      defaultSize: settings.defaultSize || state.settings.defaultSize,
+    };
+  }
+
+  function renderPinnedNotice() {
+    if (!el.pinnedNoticeTitle || !el.pinnedNoticeText) return;
+    if (state.edition === 'builtin') {
+      el.pinnedNoticeTitle.textContent = '内置版 · 仅提供内置工作流';
+      el.pinnedNoticeText.textContent =
+        '当前为纯内置版，只能使用软件内置的 Krea2 工作流与内置运行环境，不能连接外部 ComfyUI，也不支持自定义工作流。如需外接 ComfyUI 或使用其他工作流，请下载完整版。';
+    } else {
+      el.pinnedNoticeTitle.textContent = '完整版 · 可连接外部 ComfyUI';
+      el.pinnedNoticeText.textContent =
+        '可在生图页点击“外部设置”填写本机或局域网的 ComfyUI 地址（默认 http://127.0.0.1:8188）来使用外部工作流，工作流文件需放在 ComfyUI 的 user/default/workflows 目录中。外部工作流只适配常见基础节点（如 UNETLoader、CLIPLoader、VAELoader、CLIPTextEncode、LoraLoader、EmptyLatentImage、ResolutionSelector、KSampler / KSamplerAdvanced、VAEDecode、SaveImage），包含自定义节点或特殊节点的工作流可能无法生成。';
+    }
+  }
+
+  async function loadSettings() {
+    if (!api || !api.settingsGet) return;
+    try {
+      const res = await api.settingsGet();
+      if (res && res.ok && res.settings) {
+        state.settings = settingsFromResult(res.settings);
+        updateSettingsUI();
+      }
+    } catch {
+      /* 保持默认值 */
+    }
+  }
+
+  async function openSettings() {
+    setSettingsView('main');
+    renderPinnedNotice();
+    updateSettingsUI();
+    openOverlay(el.settingsOverlay);
+    await Promise.all([loadSettings(), loadAiStatus()]);
+  }
+
+  function closeSettings() {
+    setSettingsView('main');
+    closeOverlay(el.settingsOverlay);
+  }
+
+  async function updateSetting(key, value) {
+    if (!api || !api.settingsUpdate || state.settingsBusy) {
+      updateSettingsUI();
+      return;
+    }
+    state.settingsBusy = true;
+    if (el.autoStartInput) el.autoStartInput.disabled = true;
+    if (el.autoLaunchComfyInput) el.autoLaunchComfyInput.disabled = true;
+    if (el.closeToTrayInput) el.closeToTrayInput.disabled = true;
+    if (el.defaultRatioSelect) el.defaultRatioSelect.disabled = true;
+    if (el.defaultSizeSelect) el.defaultSizeSelect.disabled = true;
+    try {
+      const payload = typeof key === 'object' && key ? { ...key } : {};
+      if (typeof key !== 'object') payload[key] = value;
+      const res = await api.settingsUpdate(payload);
+      if (!res || !res.ok) throw new Error((res && res.error) || '保存设置失败');
+      if (res.settings) {
+        state.settings = settingsFromResult(res.settings);
+      }
+      updateSettingsUI();
+      window.dispatchEvent(
+        new CustomEvent('krea-settings-changed', { detail: { settings: state.settings } })
+      );
+      if (typeof key === 'object') {
+        toast('默认分辨率设置已更新', 'success');
+        return;
+      }
+      const message =
+        key === 'autoStart'
+          ? value
+            ? '已开启开机自动启动'
+            : '已关闭开机自动启动'
+          : key === 'autoLaunchComfy'
+            ? value
+              ? '已开启自动拉起 ComfyUI 实例'
+              : '已关闭自动拉起 ComfyUI 实例'
+            : key === 'defaultRatio' || key === 'defaultSize'
+              ? '默认分辨率设置已更新'
+              : value
+                ? '已开启关闭到托盘'
+                : '已关闭关闭到托盘';
+      toast(message, 'success');
+    } catch (err) {
+      updateSettingsUI();
+      toast((err && err.message) || '保存设置失败', 'error');
+    } finally {
+      state.settingsBusy = false;
+      if (el.autoStartInput) el.autoStartInput.disabled = false;
+      if (el.autoLaunchComfyInput) el.autoLaunchComfyInput.disabled = false;
+      if (el.closeToTrayInput) el.closeToTrayInput.disabled = false;
+      if (el.defaultRatioSelect) el.defaultRatioSelect.disabled = false;
+      if (el.defaultSizeSelect) el.defaultSizeSelect.disabled = false;
+    }
+  }
+
+  async function openGithubPage() {
+    if (!api || !api.openGithub) {
+      toast('桌面接口不可用，无法打开 GitHub 页面', 'error');
+      return;
+    }
+    const res = await api.openGithub();
+    if (!res || !res.ok) toast((res && res.error) || '无法打开 GitHub 页面', 'error');
+  }
+
+  function setSettingsView(view) {
+    const provider = view === 'provider';
+    state.settingsView = provider ? 'provider' : 'main';
+    if (el.settingsMainView) el.settingsMainView.hidden = provider;
+    if (el.settingsProviderView) el.settingsProviderView.hidden = !provider;
+    if (el.settingsTitle) el.settingsTitle.textContent = provider ? '供应商配置' : '设置';
+    if (el.settingsSubtitle) {
+      el.settingsSubtitle.textContent = provider ? '供应商配置与可用模型' : '使用信息与基本偏好';
+    }
+  }
+
+  function aiStatusFromResult(res) {
+    if (!res || !res.ok) throw new Error((res && res.error) || '读取供应商配置失败');
+    return res.ai || res;
+  }
+
+  function providerLogoNode(provider) {
+    const wrap = document.createElement('span');
+    wrap.className = 'provider-logo';
+    if (provider && provider.logo === 'deepseek') {
+      const img = document.createElement('img');
+      img.src = 'deepseek.svg';
+      img.alt = '';
+      wrap.appendChild(img);
+      return wrap;
+    }
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const spark = document.createElementNS(ns, 'path');
+    spark.setAttribute('d', 'M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9L12 3.5z');
+    svg.appendChild(spark);
+    wrap.appendChild(svg);
+    return wrap;
+  }
+
+  function providerLabel(status) {
+    return (status && status.providers) || [];
+  }
+
+  function providerStatusText(provider) {
+    const models = Array.isArray(provider.models) ? provider.models : [];
+    const selected = models.find((m) => m.id === provider.selectedModel) || null;
+    let text;
+    if (provider.configured) {
+      text = `已配置 · ${selected ? selected.name || selected.id : provider.selectedModel || '已选择模型'}`;
+    } else if (provider.apiKeySet) {
+      text = '已保存 API Key，等待选择模型';
+    } else {
+      text = '未配置 API Key';
+    }
+    return provider.active ? text + ' · 当前使用' : text;
+  }
+
+  function renderProviderList() {
+    if (!el.providerList) return;
+    const providers = providerLabel(state.ai);
+    el.providerList.replaceChildren();
+    if (el.providerEmptyHint) el.providerEmptyHint.hidden = providers.length > 0;
+    for (const provider of providers) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'provider-item' + (provider.active ? ' active' : '');
+      btn.dataset.providerId = provider.id;
+      btn.appendChild(providerLogoNode(provider));
+      const text = document.createElement('span');
+      text.className = 'provider-item-text';
+      const strong = document.createElement('strong');
+      strong.textContent = provider.name || '供应商';
+      const sub = document.createElement('span');
+      sub.textContent = providerStatusText(provider);
+      text.append(strong, sub);
+      const action = document.createElement('span');
+      action.className = 'provider-action';
+      action.textContent = '配置 ›';
+      btn.append(text, action);
+      btn.addEventListener('click', () => {
+        void openProviderConfig(provider.id);
+      });
+      el.providerList.appendChild(btn);
+    }
+  }
+
+  function fillProviderForm(provider) {
+    const editing = !!provider;
+    if (el.aiProviderConfigTitle) el.aiProviderConfigTitle.textContent = editing ? '编辑供应商' : '添加供应商';
+    if (el.aiProviderConfigDesc) {
+      el.aiProviderConfigDesc.textContent =
+        '填写供应商名称、接口 URL 与 API Key，保存后自动搜索可用模型';
+    }
+    if (el.aiNameInput) el.aiNameInput.value = editing ? provider.name || '' : '';
+    if (el.aiBaseUrlInput) el.aiBaseUrlInput.value = editing ? provider.baseURL || '' : '';
+    if (el.aiApiKeyInput) {
+      el.aiApiKeyInput.value = '';
+      el.aiApiKeyInput.placeholder = editing ? (provider.apiKeySet ? '已保存，输入新的 Key 可替换' : 'sk-…') : 'sk-…';
+    }
+    if (el.aiProviderLogo && el.aiProviderLogoImg) {
+      const showLogo = !!(provider && provider.logo === 'deepseek');
+      el.aiProviderLogo.hidden = !showLogo;
+      if (showLogo) {
+        el.aiProviderLogoImg.src = 'deepseek.svg';
+        el.aiProviderLogoImg.alt = provider.name || 'DeepSeek';
+      }
+    }
+    if (el.aiModelsSummary) {
+      if (!editing) {
+        el.aiModelsSummary.textContent = '保存配置后会自动搜索可用模型。';
+      } else {
+        const models = Array.isArray(provider.models) ? provider.models : [];
+        if (!provider.apiKeySet) {
+          el.aiModelsSummary.textContent = '保存配置后会自动搜索可用模型。';
+        } else if (models.length === 0) {
+          el.aiModelsSummary.textContent = '还没有获取到模型，请重新保存配置或检查网络。';
+        } else {
+          const names = models.map((m) => `${m.name || m.id}（${m.id}）`).join('、');
+          el.aiModelsSummary.textContent = `已获取 ${models.length} 个模型：${names}`;
+        }
+      }
+    }
+    if (el.aiUseBtn) el.aiUseBtn.hidden = !(editing && !provider.active);
+  }
+
+  function updateAiProviderUi() {
+    renderProviderList();
+  }
+
+  async function loadAiStatus() {
+    if (!api || !api.aiStatus) return;
+    try {
+      const res = await api.aiStatus();
+      if (!res || !res.ok) throw new Error((res && res.error) || '读取供应商配置失败');
+      state.ai = aiStatusFromResult(res);
+      updateAiProviderUi();
+    } catch (err) {
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = (err && err.message) || '读取供应商配置失败';
+        el.aiConfigStatus.className = 'settings-provider-status error';
+      }
+    }
+  }
+
+  async function openProviderConfig(providerId) {
+    const id =
+      typeof providerId === 'string' ? providerId : providerId && providerId.id ? providerId.id : '';
+    state.editingProviderId = id;
+    setSettingsView('provider');
+    if (el.aiConfigStatus) {
+      el.aiConfigStatus.textContent = '';
+      el.aiConfigStatus.className = 'settings-provider-status';
+    }
+    await loadAiStatus();
+    const provider = id ? providerLabel(state.ai).find((p) => p.id === id) || null : null;
+    fillProviderForm(provider);
+    if (el.aiNameInput && !provider) el.aiNameInput.focus();
+  }
+
+  function closeProviderConfig() {
+    state.editingProviderId = '';
+    setSettingsView('main');
+  }
+
+  async function saveProviderConfig() {
+    if (state.aiBusy) return;
+    if (!api || !api.aiConfigure) {
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = '桌面接口不可用，无法保存供应商配置';
+        el.aiConfigStatus.className = 'settings-provider-status error';
+      }
+      return;
+    }
+    const name = el.aiNameInput ? el.aiNameInput.value.trim() : '';
+    const baseURL = el.aiBaseUrlInput ? el.aiBaseUrlInput.value.trim() : '';
+    const apiKey = el.aiApiKeyInput ? el.aiApiKeyInput.value.trim() : '';
+    const editing = state.editingProviderId
+      ? providerLabel(state.ai).find((p) => p.id === state.editingProviderId) || null
+      : null;
+    if (!name) {
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = '请输入供应商名称';
+        el.aiConfigStatus.className = 'settings-provider-status error';
+      }
+      if (el.aiNameInput) el.aiNameInput.focus();
+      return;
+    }
+    if (!baseURL) {
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = '请输入接口 URL';
+        el.aiConfigStatus.className = 'settings-provider-status error';
+      }
+      if (el.aiBaseUrlInput) el.aiBaseUrlInput.focus();
+      return;
+    }
+    if (!apiKey && !(editing && editing.apiKeySet)) {
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = '请输入 API Key';
+        el.aiConfigStatus.className = 'settings-provider-status error';
+      }
+      if (el.aiApiKeyInput) el.aiApiKeyInput.focus();
+      return;
+    }
+    state.aiBusy = true;
+    if (el.aiSaveBtn) el.aiSaveBtn.disabled = true;
+    if (el.aiProviderBackBtn) el.aiProviderBackBtn.disabled = true;
+    if (el.aiConfigStatus) {
+      el.aiConfigStatus.textContent = `正在保存并搜索 ${name} 的可用模型…`;
+      el.aiConfigStatus.className = 'settings-provider-status';
+    }
+    try {
+      const res = await api.aiConfigure({
+        id: state.editingProviderId || undefined,
+        name,
+        baseURL,
+        apiKey: apiKey || undefined,
+      });
+      const status = aiStatusFromResult(res);
+      state.ai = status;
+      let saved = state.editingProviderId
+        ? providerLabel(status).find((p) => p.id === state.editingProviderId) || null
+        : providerLabel(status).find((p) => p.id === status.selectedProviderId) ||
+          providerLabel(status)[providerLabel(status).length - 1] ||
+          null;
+      if (saved) state.editingProviderId = saved.id;
+      updateAiProviderUi();
+      fillProviderForm(saved);
+      const models = saved && Array.isArray(saved.models) ? saved.models : [];
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = `已保存 ${saved ? saved.name || saved.id : name} 的配置，并获取到 ${models.length} 个可用模型`;
+        el.aiConfigStatus.className = 'settings-provider-status success';
+      }
+      toast(`已保存 ${saved ? saved.name || saved.id : name} 配置，获取到 ${models.length} 个模型`, 'success');
+    } catch (err) {
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = (err && err.message) || '保存供应商配置失败';
+        el.aiConfigStatus.className = 'settings-provider-status error';
+      }
+    } finally {
+      state.aiBusy = false;
+      if (el.aiSaveBtn) el.aiSaveBtn.disabled = false;
+      if (el.aiProviderBackBtn) el.aiProviderBackBtn.disabled = false;
+    }
+  }
+
+  async function useProvider() {
+    if (state.aiBusy || !state.editingProviderId) return;
+    if (!api || !api.aiOptions) return;
+    const id = state.editingProviderId;
+    state.aiBusy = true;
+    if (el.aiUseBtn) el.aiUseBtn.disabled = true;
+    try {
+      const res = await api.aiOptions({ providerId: id });
+      const status = aiStatusFromResult(res);
+      state.ai = status;
+      const provider = providerLabel(status).find((p) => p.id === id) || null;
+      updateAiProviderUi();
+      fillProviderForm(provider);
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = `已将 ${provider ? provider.name || provider.id : '该供应商'} 设为当前供应商`;
+        el.aiConfigStatus.className = 'settings-provider-status success';
+      }
+      toast(`已切换到 ${provider ? provider.name || provider.id : '该供应商'}`, 'success');
+    } catch (err) {
+      if (el.aiConfigStatus) {
+        el.aiConfigStatus.textContent = (err && err.message) || '切换供应商失败';
+        el.aiConfigStatus.className = 'settings-provider-status error';
+      }
+    } finally {
+      state.aiBusy = false;
+      if (el.aiUseBtn) el.aiUseBtn.disabled = false;
+    }
+  }
+
   /* ───────── 事件绑定 ───────── */
 
   function hasFiles(e) {
@@ -1934,6 +2684,14 @@
       closeHistory();
       return;
     }
+    if (el.settingsOverlay.classList.contains('open')) {
+      if (state.settingsView === 'provider') {
+        closeProviderConfig();
+        return;
+      }
+      closeSettings();
+      return;
+    }
     if (el.detailOverlay.classList.contains('open')) requestCloseDetail();
     else if (el.galleryOverlay.classList.contains('open')) {
       if (state.galleryDeleting) return;
@@ -1945,6 +2703,11 @@
   function onKeyDown(e) {
     if (e.key === 'Escape') {
       handleEscape();
+      return;
+    }
+    if (state.lightbox && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      stepLightbox(e.key === 'ArrowLeft' ? -1 : 1);
       return;
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
@@ -1982,9 +2745,7 @@
     e.preventDefault();
     const targetIsCover = !!(e.target && e.target.closest && e.target.closest('#partCover'));
     if (targetIsCover) {
-      const file = files.find(isAcceptedImageFile);
-      if (file) startCropFromFile(file);
-      else toast('请拖入 PNG、JPG、WebP、GIF、BMP 或 AVIF 图片', 'warn');
+      toast('封面只能从本案例的图片展示中选择', 'warn');
     } else {
       addImages(files);
     }
@@ -2052,11 +2813,6 @@
     /* 封面 */
     el.coverSlot.addEventListener('click', pickCover);
     el.changeCoverBtn.addEventListener('click', pickCover);
-    el.coverFileInput.addEventListener('change', () => {
-      const file = el.coverFileInput.files && el.coverFileInput.files[0];
-      el.coverFileInput.value = '';
-      if (file) startCropFromFile(file);
-    });
 
     /* 展示图片 */
     el.galleryFileInput.addEventListener('change', () => {
@@ -2151,8 +2907,68 @@
 
     /* 预览大图 */
     el.lightboxCloseBtn.addEventListener('click', closeLightbox);
+    el.lightboxPrevBtn.addEventListener('click', () => stepLightbox(-1));
+    el.lightboxNextBtn.addEventListener('click', () => stepLightbox(1));
+    el.lightboxImg.addEventListener('pointerdown', startLightboxDrag);
+    window.addEventListener('pointermove', moveLightboxDrag);
+    window.addEventListener('pointerup', endLightboxDrag);
+    window.addEventListener('pointercancel', endLightboxDrag);
     el.lightbox.addEventListener('mousedown', (e) => {
       if (e.target === el.lightbox) closeLightbox();
+    });
+    el.lightbox.addEventListener(
+      'wheel',
+      (e) => {
+        if (!state.lightbox) return;
+        e.preventDefault();
+        zoomLightbox(e.deltaY, e.clientX, e.clientY);
+      },
+      { passive: false }
+    );
+
+    /* 设置 */
+    el.openSettingsBtn.addEventListener('click', () => {
+      void openSettings();
+    });
+    el.settingsBackBtn.addEventListener('click', () => {
+      if (state.settingsView === 'provider') closeProviderConfig();
+      else closeSettings();
+    });
+    el.settingsOverlay.addEventListener('mousedown', (e) => {
+      if (e.target === el.settingsOverlay) closeSettings();
+    });
+    el.githubLinkBtn.addEventListener('click', () => {
+      void openGithubPage();
+    });
+    el.autoStartInput.addEventListener('change', () => {
+      void updateSetting('autoStart', el.autoStartInput.checked);
+    });
+    el.autoLaunchComfyInput.addEventListener('change', () => {
+      void updateSetting('autoLaunchComfy', el.autoLaunchComfyInput.checked);
+    });
+    el.closeToTrayInput.addEventListener('change', () => {
+      void updateSetting('closeToTray', el.closeToTrayInput.checked);
+    });
+    if (el.defaultRatioSelect) {
+      el.defaultRatioSelect.addEventListener('change', () => {
+        const ratioId = el.defaultRatioSelect.value;
+        const sizeKey = fillDefaultSizeOptions(ratioId, state.settings.defaultSize);
+        if (el.defaultSizeSelect) el.defaultSizeSelect.value = sizeKey;
+        void updateSetting({ defaultRatio: ratioId, defaultSize: sizeKey });
+      });
+    }
+    if (el.defaultSizeSelect) {
+      el.defaultSizeSelect.addEventListener('change', () => {
+        void updateSetting('defaultSize', el.defaultSizeSelect.value);
+      });
+    }
+    el.addProviderBtn.addEventListener('click', () => {
+      void openProviderConfig();
+    });
+    el.aiProviderBackBtn.addEventListener('click', closeProviderConfig);
+    if (el.aiUseBtn) el.aiUseBtn.addEventListener('click', () => { void useProvider(); });
+    el.aiSaveBtn.addEventListener('click', () => {
+      void saveProviderConfig();
     });
 
     /* 拖放图片 */
@@ -2259,21 +3075,37 @@
     refreshLibrary: reloadLibraryFromDisk,
     createCaseFromGenerated,
     addGeneratedToCase,
+    findCaseByMedia: (file) => findCaseByMedia(file),
     toast: (message, kind = '') => toast(message, kind),
     mediaThumbUrl: (file) => mediaThumbUrl(file),
     formatTime: (ts) => formatTime(ts),
-    openLightbox: (url) => openLightbox(url),
+    openLightbox: (input, index, onChange) => openLightbox(input, index, onChange),
   };
+
+  function findCaseByMedia(file) {
+    if (!file) return null;
+    const cases = (state.library && state.library.cases) || [];
+    for (const c of cases) {
+      if (!c) continue;
+      if (c.cover === file) return { id: c.id, title: c.title || '', media: 'cover' };
+      if (Array.isArray(c.images) && c.images.includes(file)) {
+        return { id: c.id, title: c.title || '', media: 'image' };
+      }
+    }
+    return null;
+  }
 
   /* ───────── 启动 ───────── */
 
   async function init() {
+    document.title = state.edition === 'builtin' ? 'K-图鉴内置版' : 'K-图鉴';
     bindEvents();
     if (!api) {
-      toast('桌面接口不可用，请通过 Krea2图鉴.exe 启动', 'error');
+      toast('桌面接口不可用，请通过 K-图鉴.exe 启动', 'error');
       renderRail();
       return;
     }
+    await loadSettings();
     try {
       const res = await api.loadLibrary();
       if (!res || !res.ok) {

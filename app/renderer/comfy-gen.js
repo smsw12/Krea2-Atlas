@@ -44,20 +44,42 @@
       sizes: [{ key: '1024x1024', width: 1024, height: 1024 }],
     },
   ];
+  const RATIOS =
+    api && Array.isArray(api.ratios) && api.ratios.length ? api.ratios : FALLBACK_RATIOS;
+  const EDITION = (api && api.edition) || 'full';
+
+  const EFFORTS = ['Off', 'Low', 'High', 'Max'];
+  const EFFORT_CANDIDATES = {
+    Low: ['low', 'minimal', 'medium'],
+    High: ['high', 'medium', 'xhigh', 'low', 'minimal'],
+    Max: ['max', 'xhigh', 'high', 'medium', 'low', 'minimal'],
+  };
 
   const el = {
     openGenBtn: $('openGenBtn'),
     genOverlay: $('genOverlay'),
     genCloseBtn: $('genCloseBtn'),
     genInstanceText: $('genInstanceText'),
-    genConfigToggleBtn: $('genConfigToggleBtn'),
+    genExternalToggleBtn: $('genExternalToggleBtn'),
+    genExternalPanel: $('genExternalPanel'),
+    genExternalUrl: $('genExternalUrl'),
+    genExternalSaveBtn: $('genExternalSaveBtn'),
+    genExternalClearBtn: $('genExternalClearBtn'),
     genReconnectBtn: $('genReconnectBtn'),
-    genConfigPanel: $('genConfigPanel'),
-    genConfigUrl: $('genConfigUrl'),
-    genConfigDir: $('genConfigDir'),
-    genConfigSaveBtn: $('genConfigSaveBtn'),
+    genWorkflowRow: $('genWorkflowRow'),
     genWorkflowSelect: $('genWorkflowSelect'),
     genReloadWorkflowsBtn: $('genReloadWorkflowsBtn'),
+    genWorkflowWarn: $('genWorkflowWarn'),
+    genWorkflowWarnText: $('genWorkflowWarnText'),
+    genPromptWarn: $('genPromptWarn'),
+    genPromptWarnText: $('genPromptWarnText'),
+    genModelBtn: $('genModelBtn'),
+    genModelMenu: $('genModelMenu'),
+    genEffortBar: $('genEffortBar'),
+    genEffortIndicator: $('genEffortIndicator'),
+    genAiBalance: $('genAiBalance'),
+    genAiTokens: $('genAiTokens'),
+    genOptimizeBtn: $('genOptimizeBtn'),
     genImportPromptBtn: $('genImportPromptBtn'),
     genPositiveInput: $('genPositiveInput'),
     genNegativeInput: $('genNegativeInput'),
@@ -106,7 +128,7 @@
     continuous: false,
     continuousStopping: false,
     workflows: [],
-    ratios: FALLBACK_RATIOS,
+    ratios: RATIOS,
     connected: false,
     ratiosFilled: false,
     items: [],
@@ -121,6 +143,23 @@
     caseItems: [],
     caseQuery: '',
     menuId: '',
+    resultsLoaded: false,
+    resultsLoading: false,
+    clearedBound: false,
+    defaultRatio: '16:9',
+    defaultSize: '1920x1080',
+    mode: 'builtin',
+    baseURL: '',
+    externalBaseURL: '',
+    ai: null,
+    aiLoading: false,
+    aiAdjusting: false,
+    modelMenuOpen: false,
+    optimizing: false,
+    aiBalance: null,
+    aiBalanceLoading: false,
+    aiBalanceError: '',
+    lastTokenUsage: null,
   };
 
   function openOverlay(node) {
@@ -162,12 +201,108 @@
   }
 
   function makeItem(result) {
+    const raw = result && typeof result === 'object' ? result : {};
+    const adoptedRaw = raw.adopted;
+    const adopted =
+      adoptedRaw && adoptedRaw.image && adoptedRaw.cover
+        ? {
+            image: adoptedRaw.image,
+            cover: adoptedRaw.cover,
+            meta: adoptedRaw.meta || result,
+          }
+        : null;
     return {
       result,
-      adopted: null,
-      savedGallery: false,
+      adopted,
+      savedGallery: raw.savedGallery === true || !!raw.savedGalleryAt,
       caseAdded: false,
+      caseTitle: '',
     };
+  }
+
+  /** 生成图是否已经属于某个案例：直接用当前案例库实时判断，已删案例会自动复原 */
+  function detectItemCaseState(item) {
+    if (!item || !item.result) return false;
+    try {
+      const adoptedName =
+        item.adopted && item.adopted.image && typeof item.adopted.image === 'object'
+          ? item.adopted.image.file
+          : '';
+      const mediaName = adoptedName || item.result.file;
+      const found =
+        appBridge && typeof appBridge.findCaseByMedia === 'function'
+          ? appBridge.findCaseByMedia(mediaName)
+          : null;
+      item.caseAdded = !!found;
+      item.caseTitle = found && found.title ? found.title : '';
+    } catch {
+      /* 桥接不可用时保持原状态 */
+    }
+    return !!item.caseAdded;
+  }
+
+  /** 生成图是否还在画廊：直接检查画廊文件（记录编号失效时按内容匹配） */
+  async function detectItemGalleryState(item) {
+    if (!item || !item.result || !api || !api.comfyGalleryStatus) return false;
+    const seq = (item.galleryCheckSeq = (item.galleryCheckSeq || 0) + 1);
+    try {
+      const res = await api.comfyGalleryStatus(item.result.id);
+      if (seq !== item.galleryCheckSeq) return !!item.savedGallery;
+      if (!gen.items.includes(item)) return false;
+      const saved = !!(res && res.ok && res.saved === true);
+      const galleryName = (res && res.ok && res.galleryName) || '';
+      item.savedGallery = saved;
+      if (galleryName) item.galleryName = galleryName;
+      else delete item.galleryName;
+      item.result = { ...item.result, savedGallery: saved };
+      if (galleryName) item.result.galleryName = galleryName;
+      else delete item.result.galleryName;
+      if (!saved) delete item.result.savedGalleryAt;
+      return saved;
+    } catch {
+      return !!item.savedGallery;
+    } finally {
+      updateButtons();
+    }
+  }
+
+  function currentWorkflow() {
+    return gen.workflows.find((wf) => wf.id === el.genWorkflowSelect.value) || null;
+  }
+
+  function updateWorkflowWarning() {
+    if (!el.genWorkflowWarn) return;
+    const wf = currentWorkflow();
+    const count = wf ? Number(wf.unetCount) || 0 : 0;
+    if (count > 1) {
+      if (el.genWorkflowWarnText) {
+        el.genWorkflowWarnText.textContent =
+          `检测到工作流包含 ${count} 个 UNet 加载器，请只保留 1 个，` +
+          `关闭或删除其他 ${count - 1} 个加载器后重新保存工作流，否则可能生成失败或结果异常。`;
+      }
+      el.genWorkflowWarn.hidden = false;
+    } else {
+      if (el.genWorkflowWarnText) el.genWorkflowWarnText.textContent = '';
+      el.genWorkflowWarn.hidden = true;
+    }
+    if (el.genPromptWarn) {
+      const missing = [];
+      if (wf) {
+        if (wf.hasPositive === false) missing.push('正面提示词');
+        if (wf.hasNegative === false) missing.push('负面提示词');
+      }
+      if (missing.length) {
+        if (el.genPromptWarnText) {
+          el.genPromptWarnText.textContent =
+            `当前工作流里缺少${missing.join('、')}节点，` +
+            `你仍然可以填写对应内容，但不会写入工作流。`;
+        }
+        el.genPromptWarn.hidden = false;
+      } else {
+        if (el.genPromptWarnText) el.genPromptWarnText.textContent = '';
+        el.genPromptWarn.hidden = true;
+      }
+    }
   }
 
   function applyPromptFields(prompt, negativePrompt) {
@@ -235,6 +370,411 @@
     el.genWorkflowSelect.value = pick;
   }
 
+  function aiStatusFromResult(res) {
+    if (!res || res.ok === false) return null;
+    return res.ai || res;
+  }
+
+  function aiActiveProvider(status) {
+    const s = status || gen.ai;
+    if (!s) return null;
+    const providers = Array.isArray(s.providers) ? s.providers : [];
+    if (!providers.length) return null;
+    const id = s.selectedProviderId || s.provider || s.activeProviderId || '';
+    return (
+      providers.find((p) => p && p.id === id) ||
+      providers.find((p) => p && p.active) ||
+      providers[0] ||
+      null
+    );
+  }
+
+  function aiProvidersWithModels() {
+    const s = gen.ai;
+    return (s && Array.isArray(s.providers) ? s.providers : []).filter(
+      (p) => p && Array.isArray(p.models) && p.models.length > 0
+    );
+  }
+
+  function selectedAiModel() {
+    const s = gen.ai;
+    const provider = aiActiveProvider(s);
+    if (!provider) return null;
+    const models = Array.isArray(provider.models) ? provider.models : [];
+    return (
+      models.find((m) => m && m.id === provider.selectedModel) ||
+      models.find((m) => m && m.id === s.selectedModel) ||
+      null
+    );
+  }
+
+  function effortOptionEnabled(effort) {
+    if (effort === 'Off') return true;
+    const model = selectedAiModel();
+    if (!model) return false;
+    // 接口没有返回模型的能力元数据时，也允许选择全部强度；
+    // 具体映射交由主进程按接口返回的 supported_levels 做兼容。
+    return true;
+  }
+
+  function closeModelMenu() {
+    gen.modelMenuOpen = false;
+    if (el.genModelMenu) el.genModelMenu.hidden = true;
+    if (el.genModelBtn) el.genModelBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function positionEffortIndicator(effort) {
+    if (!el.genEffortBar || !el.genEffortIndicator) return;
+    const target = effort || (gen.ai && gen.ai.effort) || 'High';
+    const btn = el.genEffortBar.querySelector(`button[data-effort="${target}"]`);
+    if (!btn) return;
+    const barRect = el.genEffortBar.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    if (!btnRect.width) return;
+    const first = !el.genEffortIndicator.style.width;
+    if (first) el.genEffortIndicator.style.transition = 'none';
+    el.genEffortIndicator.style.width = `${btnRect.width}px`;
+    el.genEffortIndicator.style.transform = `translateX(${btnRect.left - barRect.left}px)`;
+    if (first) {
+      requestAnimationFrame(() => {
+        el.genEffortIndicator.style.transition = '';
+      });
+    }
+  }
+
+  function updateAiControls() {
+    if (!el.genModelBtn) return;
+    const s = gen.ai;
+    const conf = !!(s && s.configured);
+    const model = selectedAiModel();
+    const provider = aiActiveProvider(s);
+    const providerModels = aiProvidersWithModels();
+    el.genModelBtn.textContent =
+      conf && model
+        ? providerModels.length > 1 && provider
+          ? `${provider.name || provider.id} · ${model.name || model.id}`
+          : model.name || model.id
+        : conf
+          ? '未选择模型'
+          : '选择模型';
+    el.genModelBtn.title = conf
+      ? '选择用于优化提示词的 AI 模型'
+      : '请先在 设置 → 供应商 中添加供应商并保存 API Key';
+    el.genModelBtn.disabled = gen.optimizing || gen.aiLoading;
+    const buttons = el.genEffortBar ? el.genEffortBar.querySelectorAll('button[data-effort]') : [];
+    for (const btn of buttons) {
+      const effort = btn.dataset.effort;
+      const enabled = !!model && effortOptionEnabled(effort);
+      btn.disabled = !enabled || gen.optimizing;
+      btn.setAttribute('aria-checked', s && s.effort === effort ? 'true' : 'false');
+    }
+    positionEffortIndicator(s && s.effort);
+    if (el.genOptimizeBtn) el.genOptimizeBtn.disabled = gen.optimizing;
+    updateAiMeta();
+  }
+
+  function formatBalanceAmount(entry) {
+    const symbols = { CNY: '¥', USD: '$' };
+    const currency = String((entry && entry.currency) || '');
+    const num = Number(entry && entry.total);
+    const amount = Number.isFinite(num) ? num.toFixed(2) : String((entry && entry.total) || '0');
+    const symbol = symbols[currency] || (currency ? currency + ' ' : '');
+    return symbol + amount;
+  }
+
+  function updateAiMeta() {
+    const active = (gen.ai && gen.ai.name) || (aiActiveProvider(gen.ai) && aiActiveProvider(gen.ai).name) || 'AI 供应商';
+    if (el.genAiBalance) {
+      const s = gen.ai;
+      if (!s || !s.configured) {
+        el.genAiBalance.textContent = '余额 —';
+        el.genAiBalance.title = '配置供应商 API Key 后显示账户余额（目前 DeepSeek 支持余额查询）';
+      } else if (gen.aiBalanceLoading) {
+        el.genAiBalance.textContent = '余额 查询中…';
+        el.genAiBalance.title = `正在查询 ${active} 账户余额`;
+      } else if (gen.aiBalanceError) {
+        el.genAiBalance.textContent = '余额 —';
+        el.genAiBalance.title = '余额查询失败：' + gen.aiBalanceError;
+      } else if (gen.aiBalance && gen.aiBalance.supported === false) {
+        el.genAiBalance.textContent = '余额 不支持';
+        el.genAiBalance.title = `${active} 没有提供余额查询接口`;
+      } else if (gen.aiBalance && Array.isArray(gen.aiBalance.balances) && gen.aiBalance.balances.length) {
+        const infos = gen.aiBalance.balances;
+        el.genAiBalance.textContent =
+          '余额 ' + infos.map(formatBalanceAmount).join(' / ');
+        el.genAiBalance.title =
+          infos
+            .map(
+              (b) =>
+                `${b.currency} 总余额 ${b.total}（赠送 ${b.granted} / 充值 ${b.toppedUp}）`
+            )
+            .join('\n') + (gen.aiBalance.available ? '' : '\n账户当前不可用');
+      } else {
+        el.genAiBalance.textContent = '余额 —';
+        el.genAiBalance.title = '未获取到余额信息';
+      }
+    }
+    if (el.genAiTokens) {
+      const u = gen.lastTokenUsage;
+      if (u) {
+        el.genAiTokens.textContent = `本次 ${u.totalTokens} tokens`;
+        const parts = [`输入 ${u.promptTokens}`, `输出 ${u.completionTokens}`];
+        if (u.reasoningTokens) parts.push(`其中思考 ${u.reasoningTokens}`);
+        if (u.promptCacheHitTokens) parts.push(`缓存命中 ${u.promptCacheHitTokens}`);
+        el.genAiTokens.title = '本次一键优化 Token 消耗：' + parts.join(' · ');
+      } else {
+        el.genAiTokens.textContent = '本次 — tokens';
+        el.genAiTokens.title = '点击“一键优化”后显示本次消耗的 Token 数量';
+      }
+    }
+  }
+
+  async function refreshAiBalance() {
+    if (!api || !api.aiBalance) return;
+    const s = gen.ai;
+    if (!s || !s.configured) {
+      gen.aiBalance = null;
+      gen.aiBalanceError = '';
+      gen.aiBalanceLoading = false;
+      updateAiMeta();
+      return;
+    }
+    gen.aiBalanceLoading = true;
+    gen.aiBalanceError = '';
+    updateAiMeta();
+    try {
+      const res = await api.aiBalance();
+      if (!res || res.ok === false) throw new Error((res && res.error) || '余额查询失败');
+      gen.aiBalance = {
+        supported: res.supported !== false,
+        available: res.available !== false,
+        balances: Array.isArray(res.balances) ? res.balances : [],
+      };
+    } catch (err) {
+      gen.aiBalance = null;
+      gen.aiBalanceError = errorText(err, '余额查询失败');
+    } finally {
+      gen.aiBalanceLoading = false;
+      updateAiMeta();
+    }
+  }
+
+  function renderModelMenu() {
+    if (!el.genModelMenu) return;
+    el.genModelMenu.replaceChildren();
+    const s = gen.ai;
+    const providers = aiProvidersWithModels();
+    if (!s || !providers.length) {
+      const p = document.createElement('p');
+      p.className = 'gen-model-empty';
+      p.textContent = '请先在 设置 → 供应商 中添加供应商并保存 API Key';
+      el.genModelMenu.appendChild(p);
+      return;
+    }
+    const active = aiActiveProvider(s);
+    for (const provider of providers) {
+      const head = document.createElement('div');
+      head.className = 'gen-model-provider';
+      head.textContent = provider.name || provider.id;
+      el.genModelMenu.appendChild(head);
+      for (const model of provider.models) {
+        const btn = document.createElement('button');
+        const selected =
+          !!active &&
+          provider.id === active.id &&
+          model.id === (provider.selectedModel || s.selectedModel);
+        btn.type = 'button';
+        btn.className = 'gen-model-item' + (selected ? ' selected' : '');
+        btn.dataset.providerId = provider.id;
+        btn.dataset.modelId = model.id;
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+        btn.textContent = model.name || model.id;
+        btn.title = `${provider.name || provider.id} / ${model.id}`;
+        btn.addEventListener('click', () => {
+          void selectAiModel(provider.id, model.id);
+        });
+        el.genModelMenu.appendChild(btn);
+      }
+    }
+  }
+
+  function toggleModelMenu() {
+    if (!el.genModelMenu) return;
+    gen.modelMenuOpen = !gen.modelMenuOpen;
+    if (gen.modelMenuOpen) {
+      renderModelMenu();
+      el.genModelMenu.hidden = false;
+    } else {
+      el.genModelMenu.hidden = true;
+    }
+    if (el.genModelBtn) el.genModelBtn.setAttribute('aria-expanded', gen.modelMenuOpen ? 'true' : 'false');
+  }
+
+  async function ensureValidAiEffort() {
+    const s = gen.ai;
+    if (!s || !s.selectedModel || gen.aiAdjusting) return;
+    const current = EFFORTS.includes(s.effort) ? s.effort : 'High';
+    if (effortOptionEnabled(current)) return;
+    const fallback = ['Max', 'High', 'Low'].find((e) => effortOptionEnabled(e)) || 'Off';
+    gen.aiAdjusting = true;
+    try {
+      const res = await api.aiOptions({ effort: fallback });
+      const st = aiStatusFromResult(res);
+      if (res && res.ok && st && typeof st === 'object') gen.ai = st;
+    } catch {
+      /* 优化时后端会按模型能力兜底裁剪 */
+    } finally {
+      gen.aiAdjusting = false;
+    }
+  }
+
+  async function refreshAiStatus() {
+    if (!api || !api.aiStatus) return;
+    gen.aiLoading = true;
+    updateAiControls();
+    try {
+      const st = aiStatusFromResult(await api.aiStatus());
+      gen.ai = st && typeof st === 'object' ? st : null;
+    } catch {
+      gen.ai = null;
+    } finally {
+      gen.aiLoading = false;
+    }
+    await ensureValidAiEffort();
+    if (gen.modelMenuOpen) renderModelMenu();
+    updateAiControls();
+    void refreshAiBalance();
+  }
+
+  async function selectAiModel(providerId, modelId) {
+    if (gen.optimizing || !providerId || !modelId) return;
+    closeModelMenu();
+    const current = gen.ai;
+    const provider = current && Array.isArray(current.providers)
+      ? current.providers.find((p) => p && p.id === providerId) || null
+      : null;
+    if (provider && current.selectedProviderId === provider.id && provider.selectedModel === modelId) return;
+    try {
+      const res = await api.aiOptions({ providerId, model: modelId });
+      const st = aiStatusFromResult(res);
+      if (!res || !res.ok || !st) throw new Error((res && res.error) || '切换模型失败');
+      gen.ai = st;
+      await ensureValidAiEffort();
+      if (gen.modelMenuOpen) renderModelMenu();
+      updateAiControls();
+      const model = selectedAiModel();
+      const active = aiActiveProvider(st);
+      const display = model ? model.name || model.id : modelId;
+      toast(
+        aiProvidersWithModels().length > 1 && active
+          ? `已切换模型：${active.name || active.id} / ${display}`
+          : '已切换模型：' + display
+      );
+    } catch (err) {
+      const msg = errorText(err, '切换模型失败');
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+    }
+  }
+
+  async function changeAiEffort(effort) {
+    if (gen.optimizing || !EFFORTS.includes(effort)) return;
+    if (effort !== 'Off' && !effortOptionEnabled(effort)) return;
+    const prevEffort = gen.ai && gen.ai.effort;
+    if (gen.ai && gen.ai.effort !== effort) {
+      gen.ai = { ...gen.ai, effort };
+    }
+    updateAiControls();
+    const seq = (gen.effortSeq = (gen.effortSeq || 0) + 1);
+    try {
+      const res = await api.aiOptions({ effort });
+      const st = aiStatusFromResult(res);
+      if (!res || !res.ok || !st) throw new Error((res && res.error) || '设置思考强度失败');
+      if (seq !== gen.effortSeq) return;
+      gen.ai = st;
+      updateAiControls();
+    } catch (err) {
+      if (seq !== gen.effortSeq) return;
+      if (gen.ai && prevEffort) {
+        gen.ai = { ...gen.ai, effort: prevEffort };
+        updateAiControls();
+      }
+      const msg = errorText(err, '设置思考强度失败');
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+    }
+  }
+
+  async function optimizePromptNow() {
+    if (gen.optimizing) return;
+    const positive = el.genPositiveInput.value.trim();
+    const negative = el.genNegativeInput.value.trim();
+    if (!positive) {
+      const msg = '请先输入正面提示词，再点击“一键优化”';
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    if (!api || !api.aiOptimize) {
+      const msg = 'AI 优化接口不可用';
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    const s = gen.ai;
+    if (!s || !s.configured) {
+      const msg = '请先在 设置 → 供应商 中添加供应商并保存 API Key';
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    gen.optimizing = true;
+    updateButtons();
+    updateAiControls();
+    const providerName = (aiActiveProvider(s) && aiActiveProvider(s).name) || s.name || 'AI';
+    setStatus(`正在用 ${providerName} 优化提示词…`);
+    try {
+      const res = await api.aiOptimize({ positivePrompt: positive, negativePrompt: negative });
+      if (!res || !res.ok) throw new Error((res && res.error) || '优化提示词失败');
+      const outPositive = String(res.positive || '').trim();
+      const outNegative = String(res.negative || '').trim();
+      if (outPositive) el.genPositiveInput.value = outPositive;
+      if (negative && outNegative) el.genNegativeInput.value = outNegative;
+      gen.lastTokenUsage =
+        res.usage && typeof res.usage === 'object'
+          ? {
+              promptTokens: Number(res.usage.promptTokens) || 0,
+              completionTokens: Number(res.usage.completionTokens) || 0,
+              totalTokens: Number(res.usage.totalTokens) || 0,
+              promptCacheHitTokens: Number(res.usage.promptCacheHitTokens) || 0,
+              promptCacheMissTokens: Number(res.usage.promptCacheMissTokens) || 0,
+              reasoningTokens: Number(res.usage.reasoningTokens) || 0,
+            }
+          : null;
+      const model = selectedAiModel();
+      const usedProvider = res.providerName || providerName;
+      const label = [usedProvider, model ? model.name || model.id : '', res.effort || s.effort]
+        .filter(Boolean)
+        .join(' · ');
+      setStatus(
+        '提示词已优化' + (label ? `（${label}）` : ''),
+        'success'
+      );
+      toast('提示词已优化');
+      updateAiMeta();
+      void refreshAiBalance();
+    } catch (err) {
+      const msg = errorText(err, '优化提示词失败');
+      setStatus('优化提示词失败：' + msg, 'error');
+      toast('优化提示词失败：' + msg, 'error');
+    } finally {
+      gen.optimizing = false;
+      updateButtons();
+      updateAiControls();
+    }
+  }
+
   function updateButtons() {
     const generating = gen.generating;
     const preparing = gen.preparing;
@@ -264,24 +804,32 @@
         ? 'on'
         : 'off';
     el.genReconnectBtn.title = preparing
-      ? '正在拉起 Krea2 实例…'
+      ? '正在启动 ComfyUI…'
       : gen.connected
-        ? '已连接 Krea2 实例，点击重新检测'
-        : '检测并拉起 Krea2 实例';
+        ? '已连接 ComfyUI，点击重新检测'
+        : gen.mode === 'builtin'
+          ? '启动内置 ComfyUI'
+          : '检测外部 ComfyUI';
     el.genReloadWorkflowsBtn.disabled = generating || preparing || gen.continuous || !gen.connected;
-    el.genConfigSaveBtn.disabled = generating || preparing || gen.continuous;
     el.genWorkflowSelect.disabled = generating || preparing || gen.workflows.length === 0;
     el.genRatioSelect.disabled = generating || preparing;
     el.genSizeSelect.disabled = generating || preparing;
 
     const item = currentItem();
     el.genSaveGalleryBtn.textContent =
-      item && item.savedGallery ? '已保存到画廊' : '保存到画廊';
+      item && item.savedGallery ? '已保存到画廊' : '添加到画廊';
+    el.genSaveGalleryBtn.title =
+      item && item.savedGallery
+        ? '这张图已在画廊中，再次点击可从画廊删除'
+        : '把这张图添加到画廊';
     el.genSaveGalleryBtn.disabled =
-      !item || item.savedGallery || gen.savingGallery || gen.addingCase;
-    el.genToCaseBtn.textContent = item && item.caseAdded ? '已存为案例' : '存为案例';
-    el.genToCaseBtn.disabled =
-      !item || item.caseAdded || gen.addingCase || generating || preparing;
+      !item || gen.savingGallery || gen.addingCase;
+    el.genToCaseBtn.textContent = item && item.caseAdded ? '已添加到案例' : '添加案例';
+    el.genToCaseBtn.title =
+      item && item.caseAdded
+        ? '这张图已在案例中，仍可再次添加到新案例或已有案例'
+        : '把这张生成图添加到新案例或已有案例';
+    el.genToCaseBtn.disabled = !item || gen.addingCase;
     el.genDeleteBtn.disabled =
       !item || gen.deleting || gen.clearing || gen.addingCase || gen.savingGallery;
     el.genDeleteAllBtn.disabled =
@@ -297,6 +845,7 @@
     for (const card of el.genCaseRail.querySelectorAll('.gen-case-card')) {
       card.disabled = gen.addingCase || gen.importingPrompt;
     }
+    updateAiControls();
   }
 
   function setInstanceText(text) {
@@ -320,19 +869,30 @@
       found: res.found === true,
       healthy: res.healthy === true,
       version: res.version || '',
-      instance: res.instance || null,
       error: res.error || '',
+      edition: res.edition || EDITION,
+      mode: res.mode || (res.externalBaseURL ? 'external' : 'builtin'),
+      baseURL: res.baseURL || '',
+      externalBaseURL: res.externalBaseURL || '',
     };
+    gen.mode = info.mode;
+    gen.baseURL = info.baseURL;
+    gen.externalBaseURL = info.externalBaseURL;
     gen.connected = info.found && info.healthy;
-    const label = (info.instance && (info.instance.label || info.instance.id)) || 'Krea2';
-    const base = (info.instance && info.instance.baseURL) || '';
-    if (info.healthy) {
-      setInstanceText(`已连接：${label} · ${base}${info.version ? ' · v' + info.version : ''}`);
-    } else if (info.found) {
-      setInstanceText(`已找到 ${label}（${base}），尚未连接`);
-    } else {
-      setInstanceText('未检测到 Krea 实例，可点击“启动 / 连接”或“手动配置”');
+    if (el.genExternalUrl && document.activeElement !== el.genExternalUrl && info.externalBaseURL) {
+      el.genExternalUrl.value = info.externalBaseURL;
     }
+    const label = info.mode === 'builtin' ? '内置 ComfyUI' : '外部 ComfyUI';
+    if (info.healthy) {
+      setInstanceText(
+        `已连接${label} · ${info.baseURL}${info.version ? ' · v' + info.version : ''}`
+      );
+    } else if (info.mode === 'builtin') {
+      setInstanceText('内置 ComfyUI 未启动，点击“启动 / 连接”启动');
+    } else {
+      setInstanceText(`外部 ComfyUI 未连接：${info.baseURL || info.externalBaseURL || ''}`);
+    }
+    if (el.genExternalToggleBtn) el.genExternalToggleBtn.hidden = EDITION !== 'full';
     updateButtons();
     return info;
   }
@@ -346,21 +906,27 @@
     gen.workflows = Array.isArray(res.workflows) ? res.workflows : [];
     fillWorkflows(gen.workflows, res.defaultId, resetChoices || gen.workflows.length === 0);
     fillRatios(res.ratios, res.defaultRatio, res.defaultSize, resetChoices);
-    if (res.instance) {
+    updateWorkflowWarning();
+    if (el.genWorkflowRow) el.genWorkflowRow.hidden = res.mode === 'builtin';
+    if (res.mode === 'builtin') {
+      setInstanceText('已连接内置 ComfyUI · 使用内置工作流');
+    } else if (res.instance) {
       setInstanceText(
-        `已连接：${res.instance.label || res.instance.id || 'Krea2'} · ${res.instance.baseURL || ''}`
+        `已连接外部 ComfyUI · ${res.instance.baseURL || ''}`
       );
     }
     updateButtons();
     setStatus(
       gen.workflows.length
-        ? `已检测到 ${gen.workflows.length} 个可用工作流`
-        : '没有检测到可用的 Krea2 工作流'
+        ? res.mode === 'builtin'
+          ? '已就绪：使用内置工作流'
+          : `已检测到 ${gen.workflows.length} 个可用工作流`
+        : '当前外部 ComfyUI 的工作流文件夹里没有可用工作流'
     );
     return res;
   }
 
-  async function ensureConnected(auto, forceReload) {
+  async function ensureConnected(auto, forceReload, allowLaunch = true) {
     if (isBusy()) return;
     const info = await refreshStatus();
     if (info.healthy) {
@@ -381,34 +947,95 @@
       return;
     }
     if (!info.found) {
-      if (auto) {
-        setStatus('未检测到 Krea2 实例。可点击“手动配置”填写地址或安装目录，再点“启动 / 连接”。');
+      if (info.mode === 'builtin') {
+        setStatus(auto ? '内置 ComfyUI 尚未启动，点击“启动 / 连接”启动。' : '点击“启动 / 连接”启动内置 ComfyUI。');
       } else {
-        setStatus('未检测到名字含 Krea 的实例，请手动填写 ComfyUI 地址或安装目录', 'error');
-        el.genConfigPanel.hidden = false;
-        el.genConfigToggleBtn.setAttribute('aria-expanded', 'true');
+        setStatus('外部 ComfyUI 未连接，请确认地址已启动，或在“外部设置”中修改。', auto ? '' : 'error');
       }
+      updateButtons();
+      return;
+    }
+    if (!allowLaunch) {
+      setStatus(info.mode === 'builtin' ? '点击“启动 / 连接”启动内置 ComfyUI。' : '外部 ComfyUI 尚未就绪，点击“启动 / 连接”重新检测。');
       updateButtons();
       return;
     }
     gen.preparing = true;
     updateButtons();
-    setStatus('正在启动 Krea2 实例…（首次启动可能需要几十秒，请稍候）');
+    setInstanceText(
+      info.mode === 'builtin'
+        ? '正在启动内置 ComfyUI…（首次启动可能需要一些时间，请稍候）'
+        : '正在连接外部 ComfyUI…'
+    );
+    setStatus(
+      info.mode === 'builtin' ? '正在启动内置 ComfyUI…' : '正在连接外部 ComfyUI…'
+    );
     try {
       const res = await api.comfyPrepare();
-      if (!res || !res.ok) throw new Error((res && res.error) || '启动 Krea2 失败');
+      if (!res || !res.ok) throw new Error((res && res.error) || '启动 ComfyUI 失败');
       setStatus('实例已连接，正在读取工作流…');
       await refreshStatus();
       await loadWorkflows({ resetChoices: gen.workflows.length === 0 });
     } catch (err) {
       gen.connected = false;
-      const msg = errorText(err, '启动 Krea2 失败');
+      const msg = errorText(err, '启动 ComfyUI 失败');
+      setInstanceText(
+        info.mode === 'builtin'
+          ? '内置 ComfyUI 启动失败，点击“启动 / 连接”重试'
+          : '未能连接外部 ComfyUI，点击“启动 / 连接”重试'
+      );
       setStatus(msg, 'error');
       if (!auto) toast(msg, 'error');
     } finally {
       gen.preparing = false;
       updateButtons();
     }
+  }
+
+  async function loadStoredResults() {
+    if (!api || !api.comfyResults || gen.resultsLoading) return;
+    gen.resultsLoading = true;
+    try {
+      const res = await api.comfyResults();
+      if (!res || !res.ok) throw new Error((res && res.error) || '读取生图记录失败');
+      const previousCurrent = gen.currentId;
+      gen.items = (Array.isArray(res.results) ? res.results : [])
+        .filter((r) => r && r.id && r.file)
+        .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+        .map(makeItem);
+      for (const item of gen.items) detectItemCaseState(item);
+      if (api && api.comfyGalleryStatus) {
+        await Promise.all(
+          gen.items.map((item) => detectItemGalleryState(item).catch(() => false))
+        );
+      }
+      if (!gen.items.some((item) => item.result.id === previousCurrent)) {
+        gen.currentId = gen.items.length ? gen.items[0].result.id : '';
+      }
+      gen.resultsLoaded = true;
+      renderResultArea();
+      updateButtons();
+    } catch {
+      gen.resultsLoaded = true;
+    } finally {
+      gen.resultsLoading = false;
+    }
+  }
+
+  function bindResultsCleared() {
+    if (!api || !api.onResultsCleared || gen.clearedBound) return;
+    gen.clearedBound = true;
+    api.onResultsCleared((payload) => {
+      if (gen.generating || gen.continuous || gen.preparing) return;
+      const count = Number(payload && payload.count) || 0;
+      gen.items = [];
+      gen.currentId = '';
+      closeThumbMenu();
+      closeCaseChooser();
+      renderResultArea();
+      updateButtons();
+      if (count > 0) toast(`已清理 ${count} 张生图预览`);
+    });
   }
 
   /* ───────── 预览列表（缩略图、提示词菜单、删除） ───────── */
@@ -533,7 +1160,11 @@
   function renderResultArea() {
     renderThumbs();
     const item = currentItem();
-    if (item) showResult(item.result);
+    if (item) {
+      detectItemCaseState(item);
+      void detectItemGalleryState(item);
+      showResult(item.result);
+    }
     else clearResult();
   }
 
@@ -542,6 +1173,7 @@
     if (!item) return;
     closeThumbMenu();
     gen.currentId = id;
+    detectItemCaseState(item);
     closeCaseChooser();
     renderResultArea();
   }
@@ -551,7 +1183,7 @@
     if (item) item.result = result;
     else {
       item = makeItem(result);
-      gen.items.push(item);
+      gen.items.unshift(item);
     }
     gen.currentId = item.result.id;
     closeCaseChooser();
@@ -750,7 +1382,11 @@
 
   async function saveGalleryNow() {
     const item = currentItem();
-    if (!item || item.savedGallery || gen.savingGallery || gen.addingCase) return;
+    if (!item || gen.savingGallery || gen.addingCase) return;
+    if (item.savedGallery) {
+      await removeGalleryNow(item);
+      return;
+    }
     const result = item.result;
     gen.savingGallery = true;
     setStatus('正在保存到画廊…');
@@ -759,6 +1395,13 @@
       const res = await api.comfySaveToGallery(result.id);
       if (!res || !res.ok) throw new Error((res && res.error) || '保存到画廊失败');
       item.savedGallery = true;
+      if (res.name) item.galleryName = res.name;
+      item.result = {
+        ...item.result,
+        savedGallery: true,
+        savedGalleryAt: Date.now(),
+        ...(res.name ? { galleryName: res.name } : {}),
+      };
       setStatus(`已保存到画廊：${res.name}`, 'success');
       toast(`已保存到画廊：${res.name}`);
     } catch (err) {
@@ -771,17 +1414,58 @@
     }
   }
 
+  async function removeGalleryNow(item) {
+    if (!item || !item.savedGallery || gen.savingGallery || gen.addingCase) return;
+    gen.savingGallery = true;
+    setStatus('正在从画廊移除…');
+    updateButtons();
+    try {
+      const res = await api.comfyRemoveFromGallery(item.result.id);
+      if (!res || !res.ok) throw new Error((res && res.error) || '从画廊移除失败');
+      item.savedGallery = false;
+      delete item.galleryName;
+      item.result = { ...item.result, savedGallery: false };
+      delete item.result.galleryName;
+      delete item.result.savedGalleryAt;
+      const removedName = (res && res.galleryName) || '';
+      if (res && res.removed) {
+        setStatus(`已从画廊移除${removedName ? '：' + removedName : ''}`, 'success');
+        toast('已从画廊移除');
+      } else {
+        setStatus('图片已不在画廊，状态已更新', 'success');
+        toast('图片已不在画廊');
+      }
+    } catch (err) {
+      const msg = errorText(err, '从画廊移除失败');
+      setStatus('从画廊移除失败：' + msg, 'error');
+      toast('从画廊移除失败：' + msg, 'error');
+    } finally {
+      gen.savingGallery = false;
+      updateButtons();
+    }
+  }
+
   async function ensureAdopted(item) {
-    if (item.adopted) return item.adopted;
     const res = await api.comfyAdopt(item.result.id);
     if (!res || !res.ok) throw new Error((res && res.error) || '保存生成图失败');
-    item.adopted = { image: res.image, cover: res.cover, meta: res.meta || item.result };
+    const meta = res.meta || item.result;
+    item.adopted = { image: res.image, cover: res.cover, meta };
+    const galleryName = res.galleryName || (meta && meta.galleryName) || '';
+    if (galleryName) item.galleryName = galleryName;
+    if ((meta && meta.savedGallery) || galleryName) {
+      item.savedGallery = true;
+      item.result = {
+        ...item.result,
+        savedGallery: true,
+        ...(galleryName ? { galleryName } : {}),
+      };
+    }
     return item.adopted;
   }
 
   async function newCaseNow() {
     const item = currentItem();
-    if (!item || item.caseAdded || gen.addingCase) return;
+    if (!item || gen.addingCase) return;
     if (!appBridge) {
       setStatus('案例功能不可用', 'error');
       return;
@@ -797,6 +1481,7 @@
         meta: item.result,
       });
       item.caseAdded = true;
+      item.caseTitle = created.title || '';
       if (currentItem() === item) closeCaseChooser();
       setStatus(`已新建案例「${created.title}」`, 'success');
       toast(`已新建案例「${created.title}」`);
@@ -889,7 +1574,7 @@
       if (gen.addingCase || gen.importingPrompt) return;
     } else {
       const item = currentItem();
-      if (!item || item.caseAdded || gen.addingCase || gen.importingPrompt) return;
+      if (!item || gen.addingCase || gen.importingPrompt) return;
     }
     gen.pickMode = mode === 'import' ? 'import' : 'add';
     el.genCasePickTitle.textContent = gen.pickMode === 'import' ? '导入提示词' : '选择已有案例';
@@ -946,7 +1631,7 @@
 
   async function addToExistingNow(caseId) {
     const item = currentItem();
-    if (!item || item.caseAdded || gen.addingCase) return;
+    if (!item || gen.addingCase) return;
     if (!appBridge) {
       setStatus('案例功能不可用', 'error');
       return;
@@ -962,12 +1647,18 @@
         meta: item.result,
       });
       item.caseAdded = true;
+      item.caseTitle = added.title || '';
       gen.pickOpen = false;
       closeOverlay(el.genCasePickOverlay);
       el.genCaseRail.replaceChildren();
       if (currentItem() === item) closeCaseChooser();
-      setStatus(`已添加到案例「${added.title}」`, 'success');
-      toast(`已添加到案例「${added.title}」`);
+      if (added.unchanged) {
+        setStatus(`这张图已经在案例「${added.title}」中`, 'success');
+        toast(`这张图已经在案例「${added.title}」中`);
+      } else {
+        setStatus(`已添加到案例「${added.title}」`, 'success');
+        toast(`已添加到案例「${added.title}」`);
+      }
     } catch (err) {
       const msg = errorText(err, '添加到案例失败');
       setStatus('添加到案例失败：' + msg, 'error');
@@ -979,26 +1670,44 @@
     }
   }
 
-  async function saveConfigNow() {
+  async function saveExternalConfigNow() {
     if (isBusy()) return;
-    const baseURL = el.genConfigUrl.value.trim();
-    const installDir = el.genConfigDir.value.trim();
+    if (!api || typeof api.comfyConfigure !== 'function') return;
+    const baseURL = el.genExternalUrl ? el.genExternalUrl.value.trim() : '';
     try {
-      const res = await api.comfyConfigure({ baseURL, installDir, label: '' });
+      const res = await api.comfyConfigure({ baseURL });
       if (!res || !res.ok) throw new Error((res && res.error) || '保存配置失败');
       setStatus('配置已保存，正在连接…');
-      el.genConfigPanel.hidden = true;
-      el.genConfigToggleBtn.setAttribute('aria-expanded', 'false');
+      if (el.genExternalPanel) el.genExternalPanel.hidden = true;
+      if (el.genExternalToggleBtn) el.genExternalToggleBtn.setAttribute('aria-expanded', 'false');
       gen.workflows = [];
       gen.connected = false;
+      updateWorkflowWarning();
       updateButtons();
-      await ensureConnected(false, true);
-      if (gen.connected) {
-        el.genConfigUrl.value = '';
-        el.genConfigDir.value = '';
-      }
+      await ensureConnected(false, true, false);
     } catch (err) {
       const msg = errorText(err, '保存配置失败');
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+    }
+  }
+
+  async function clearExternalConfigNow() {
+    if (isBusy()) return;
+    if (!api || typeof api.comfyConfigure !== 'function') return;
+    try {
+      const res = await api.comfyConfigure({ baseURL: '' });
+      if (!res || !res.ok) throw new Error((res && res.error) || '切换失败');
+      if (el.genExternalPanel) el.genExternalPanel.hidden = true;
+      if (el.genExternalUrl) el.genExternalUrl.value = '';
+      gen.workflows = [];
+      gen.connected = false;
+      updateWorkflowWarning();
+      updateButtons();
+      setStatus('已改回内置 ComfyUI');
+      await ensureConnected(false, true, false);
+    } catch (err) {
+      const msg = errorText(err, '切换失败');
       setStatus(msg, 'error');
       toast(msg, 'error');
     }
@@ -1009,7 +1718,7 @@
     try {
       const info = await refreshStatus();
       if (!info.healthy) {
-        await ensureConnected(false, true);
+        await ensureConnected(false, true, false);
         return;
       }
       await loadWorkflows({ resetChoices: false });
@@ -1023,17 +1732,29 @@
   function openGen() {
     if (gen.open) return;
     if (!api) {
-      toast('桌面接口不可用，请通过 Krea2图鉴.exe 启动', 'error');
+      toast('桌面接口不可用，请通过 K-图鉴.exe 启动', 'error');
       return;
     }
     gen.open = true;
     openOverlay(el.genOverlay);
-    if (!gen.ratiosFilled) fillRatios(FALLBACK_RATIOS, 'vertical', '1280x720', true);
+    if (!isBusy()) {
+      fillRatios(gen.ratios, gen.defaultRatio, gen.defaultSize, true);
+    }
     closeCaseChooser();
     closeThumbMenu();
+    if (!gen.resultsLoaded && !gen.resultsLoading && !gen.generating && !gen.continuous) {
+      void loadStoredResults();
+    } else {
+      const item = currentItem();
+      if (item) {
+        detectItemCaseState(item);
+        void detectItemGalleryState(item);
+      }
+    }
     updateButtons();
+    void refreshAiStatus();
     if (gen.preparing) {
-      setStatus('正在启动 Krea2 实例…（首次启动可能需要几十秒，请稍候）');
+      setStatus('正在启动 ComfyUI 实例…（首次启动可能需要几十秒，请稍候）');
     } else if (gen.generating) {
       const secs = Math.floor((Date.now() - gen.generatingStart) / 1000);
       setStatus(`正在生成… 已用 ${secs} 秒`);
@@ -1041,7 +1762,7 @@
       /* 连续生成进行中，保留当前状态文案 */
     } else {
       setStatus('');
-      void ensureConnected(true, false);
+      void ensureConnected(true, false, false);
     }
   }
 
@@ -1054,6 +1775,7 @@
       el.genCaseRail.replaceChildren();
     }
     closeThumbMenu();
+    closeModelMenu();
     closeOverlay(el.genOverlay);
     gen.open = false;
     closeCaseChooser();
@@ -1062,23 +1784,149 @@
 
   function bindEvents() {
     if (!el.openGenBtn || !el.genOverlay) return;
+    window.addEventListener('krea-settings-changed', (e) => {
+      const settings = e && e.detail && e.detail.settings;
+      if (!settings) return;
+      if (settings.defaultRatio) gen.defaultRatio = settings.defaultRatio;
+      if (settings.defaultSize) gen.defaultSize = settings.defaultSize;
+    });
     el.openGenBtn.addEventListener('click', openGen);
     el.genCloseBtn.addEventListener('click', closeGen);
     el.genOverlay.addEventListener('mousedown', (e) => {
       if (e.target === el.genOverlay) closeGen();
     });
-    el.genConfigToggleBtn.addEventListener('click', () => {
-      const hidden = !el.genConfigPanel.hidden;
-      el.genConfigPanel.hidden = hidden;
-      el.genConfigToggleBtn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
-      if (!hidden) el.genConfigUrl.focus();
-    });
-    el.genConfigSaveBtn.addEventListener('click', () => {
-      void saveConfigNow();
-    });
+    if (el.genExternalToggleBtn) {
+      el.genExternalToggleBtn.hidden = EDITION !== 'full';
+      el.genExternalToggleBtn.addEventListener('click', () => {
+        if (!el.genExternalPanel) return;
+        const hidden = !el.genExternalPanel.hidden;
+        el.genExternalPanel.hidden = hidden;
+        el.genExternalToggleBtn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+        if (!hidden) {
+          if (el.genExternalUrl && !el.genExternalUrl.value) {
+            el.genExternalUrl.value = gen.externalBaseURL || gen.baseURL || '';
+          }
+          if (el.genExternalUrl) el.genExternalUrl.focus();
+        }
+      });
+    }
+    if (el.genExternalSaveBtn) {
+      el.genExternalSaveBtn.addEventListener('click', () => {
+        void saveExternalConfigNow();
+      });
+    }
+    if (el.genExternalClearBtn) {
+      el.genExternalClearBtn.addEventListener('click', () => {
+        void clearExternalConfigNow();
+      });
+    }
     el.genReconnectBtn.addEventListener('click', () => {
       void ensureConnected(false, true);
     });
+    if (el.genModelBtn) {
+      el.genModelBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleModelMenu();
+      });
+    }
+    if (el.genModelMenu) {
+      el.genModelMenu.addEventListener('mousedown', (e) => e.stopPropagation());
+    }
+    if (el.genEffortBar) {
+      let dragging = false;
+      let dragPointerId = null;
+      let dragChanged = false;
+      let dragEffort = '';
+      let downButton = null;
+      let suppressClick = false;
+      let suppressTimer = null;
+      const effortButtons = () =>
+        Array.from(el.genEffortBar.querySelectorAll('button[data-effort]'));
+      const effortButtonAt = (clientX) => {
+        let best = null;
+        let bestDist = Infinity;
+        for (const btn of effortButtons()) {
+          const rect = btn.getBoundingClientRect();
+          const dist = Math.abs(clientX - (rect.left + rect.width / 2));
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = btn;
+          }
+        }
+        return best;
+      };
+      const paintEffort = (effort) => {
+        for (const btn of effortButtons()) {
+          btn.setAttribute('aria-checked', btn.dataset.effort === effort ? 'true' : 'false');
+        }
+        positionEffortIndicator(effort);
+      };
+      el.genEffortBar.addEventListener('click', (e) => {
+        if (suppressClick) {
+          suppressClick = false;
+          if (suppressTimer) clearTimeout(suppressTimer);
+          return;
+        }
+        const btn = e.target.closest && e.target.closest('button[data-effort]');
+        if (!btn || btn.disabled) return;
+        void changeAiEffort(btn.dataset.effort);
+      });
+      el.genEffortBar.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || gen.optimizing) return;
+        downButton = e.target.closest && e.target.closest('button[data-effort]');
+        dragging = true;
+        dragPointerId = e.pointerId;
+        dragChanged = false;
+        dragEffort = (gen.ai && gen.ai.effort) || 'High';
+        try {
+          el.genEffortBar.setPointerCapture(e.pointerId);
+        } catch {
+          /* 合成事件可能无法捕获指针 */
+        }
+      });
+      el.genEffortBar.addEventListener('pointermove', (e) => {
+        if (!dragging || e.pointerId !== dragPointerId || gen.optimizing) return;
+        const btn = effortButtonAt(e.clientX);
+        if (!btn || btn.dataset.effort === dragEffort) return;
+        if (btn.disabled) return;
+        dragEffort = btn.dataset.effort;
+        dragChanged = true;
+        paintEffort(dragEffort);
+        void changeAiEffort(dragEffort);
+      });
+      const endDrag = (e, allowTap) => {
+        if (!dragging || e.pointerId !== dragPointerId) return;
+        dragging = false;
+        dragPointerId = null;
+        const tapButton = downButton;
+        downButton = null;
+        try {
+          if (el.genEffortBar.hasPointerCapture(e.pointerId)) {
+            el.genEffortBar.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          /* ignore */
+        }
+        if (dragChanged || (allowTap && tapButton && !tapButton.disabled)) {
+          if (!dragChanged && allowTap && tapButton && !tapButton.disabled) {
+            void changeAiEffort(tapButton.dataset.effort);
+          }
+          dragChanged = false;
+          suppressClick = true;
+          if (suppressTimer) clearTimeout(suppressTimer);
+          suppressTimer = setTimeout(() => {
+            suppressClick = false;
+          }, 0);
+        }
+      };
+      el.genEffortBar.addEventListener('pointerup', (e) => endDrag(e, true));
+      el.genEffortBar.addEventListener('pointercancel', (e) => endDrag(e, false));
+    }
+    if (el.genOptimizeBtn) {
+      el.genOptimizeBtn.addEventListener('click', () => {
+        void optimizePromptNow();
+      });
+    }
     el.genReloadWorkflowsBtn.addEventListener('click', () => {
       void reloadWorkflowsNow();
     });
@@ -1088,6 +1936,9 @@
     el.genRatioSelect.addEventListener('change', () => {
       fillSizes(el.genRatioSelect.value, null);
     });
+    el.genWorkflowSelect.addEventListener('change', () => {
+      updateWorkflowWarning();
+    });
     el.genGenerateBtn.addEventListener('click', () => {
       void generateNow();
     });
@@ -1096,10 +1947,23 @@
       void cancelNow();
     });
     el.genPreviewImg.addEventListener('click', () => {
-      const result = currentResult();
-      if (!result) return;
+      const item = currentItem();
+      if (!item) return;
+      detectItemCaseState(item);
+      updateButtons();
+      const list = gen.items.map((it) => ({
+        url: resultUrl(it.result.file, false),
+        id: it.result.id,
+      }));
+      const idx = Math.max(
+        0,
+        gen.items.findIndex((it) => it.result.id === item.result.id)
+      );
       if (appBridge && typeof appBridge.openLightbox === 'function') {
-        appBridge.openLightbox(resultUrl(result.file, false));
+        appBridge.openLightbox(list, idx, (nextIndex) => {
+          const target = gen.items[nextIndex];
+          if (target) selectItem(target.result.id);
+        });
       }
     });
     el.genDeleteBtn.addEventListener('click', () => {
@@ -1114,6 +1978,13 @@
     document.addEventListener('mousedown', (e) => {
       if (el.genThumbMenu && !el.genThumbMenu.hidden && !el.genThumbMenu.contains(e.target)) {
         closeThumbMenu();
+      }
+      if (
+        gen.modelMenuOpen &&
+        e.target.closest &&
+        !e.target.closest('.gen-model-picker')
+      ) {
+        closeModelMenu();
       }
     });
     el.genThumbViewport.addEventListener(
@@ -1132,7 +2003,9 @@
     });
     el.genToCaseBtn.addEventListener('click', () => {
       const item = currentItem();
-      if (!item || item.caseAdded || gen.addingCase) return;
+      if (!item || gen.addingCase) return;
+      detectItemCaseState(item);
+      updateButtons();
       openCaseChooser();
     });
     el.genChooserCancelBtn.addEventListener('click', () => {
@@ -1174,7 +2047,11 @@
         if (e.key !== 'Escape') return;
         const lightbox = $('lightbox');
         if (lightbox && lightbox.classList.contains('open')) return;
-        if (el.genThumbMenu && !el.genThumbMenu.hidden) {
+        if (gen.modelMenuOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeModelMenu();
+        } else if (el.genThumbMenu && !el.genThumbMenu.hidden) {
           e.preventDefault();
           e.stopPropagation();
           closeThumbMenu();
@@ -1197,5 +2074,21 @@
   }
 
   bindEvents();
+  bindResultsCleared();
   updateButtons();
+  if (el.genExternalToggleBtn) el.genExternalToggleBtn.hidden = EDITION !== 'full';
+  if (api && typeof api.settingsGet === 'function') {
+    api
+      .settingsGet()
+      .then((res) => {
+        const settings = res && res.settings;
+        if (!settings) return;
+        if (settings.defaultRatio) gen.defaultRatio = settings.defaultRatio;
+        if (settings.defaultSize) gen.defaultSize = settings.defaultSize;
+        if (!gen.ratiosFilled) {
+          fillRatios(gen.ratios, gen.defaultRatio, gen.defaultSize, true);
+        }
+      })
+      .catch(() => {});
+  }
 })();

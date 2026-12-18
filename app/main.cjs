@@ -19,8 +19,28 @@ const { pathToFileURL } = require('node:url');
 const { Library, isSafeMediaName } = require('./library.cjs');
 const { renumberGallery } = require('./gallery-renumber.cjs');
 const { ComfyService } = require('./comfy.cjs');
+const { AiService } = require('./ai.cjs');
+const {
+  DEFAULT_RATIO_ID,
+  DEFAULT_SIZE_KEY,
+  resolveResolution,
+} = require('./resolution-presets.cjs');
 
-const APP_NAME = 'Krea2图鉴';
+const EDITION = (() => {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(__dirname, 'edition.json'), 'utf8'));
+    return data && data.edition === 'builtin' ? 'builtin' : 'full';
+  } catch {
+    return 'full';
+  }
+})();
+const APP_NAME = EDITION === 'builtin' ? 'K-图鉴内置版' : 'K-图鉴';
+const EXE_DIR = path.dirname(process.execPath);
+function resolveDataRoot() {
+  if (process.env.KREA2_DATA_ROOT) return path.resolve(process.env.KREA2_DATA_ROOT);
+  return EXE_DIR;
+}
+const DATA_ROOT = resolveDataRoot();
 const MEDIA_SCHEME = 'krea-media';
 const GALLERY_DIR_NAME = '图库';
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif']);
@@ -35,7 +55,7 @@ app.setPath(
   'userData',
   process.env.KREA2_DATA_DIR
     ? path.join(path.resolve(process.env.KREA2_DATA_DIR), '.runtime')
-    : path.join(path.dirname(process.execPath), 'data', '.runtime')
+    : path.join(DATA_ROOT, 'data', '.runtime')
 );
 
 protocol.registerSchemesAsPrivileged([
@@ -57,22 +77,124 @@ if (!app.requestSingleInstanceLock()) {
   let mediaDir = '';
   let galleryDir = '';
   let comfy = null;
+  let ai = null;
   let rendererDirty = false;
   let isQuitting = false;
   let tray = null;
   let initWarning = null;
+  let appSettings = {
+    autoStart: false,
+    closeToTray: true,
+    autoLaunchComfy: false,
+    defaultRatio: DEFAULT_RATIO_ID,
+    defaultSize: DEFAULT_SIZE_KEY,
+  };
+  let cleanupTimer = null;
   const thumbJobs = new Map();
   const thumbQueue = [];
   let thumbActive = 0;
 
   function resolveDataDir() {
     if (process.env.KREA2_DATA_DIR) return path.resolve(process.env.KREA2_DATA_DIR);
-    return path.join(path.dirname(app.getPath('exe')), 'data');
+    return path.join(DATA_ROOT, 'data');
   }
 
   function resolveGalleryDir() {
     if (process.env.KREA2_GALLERY_DIR) return path.resolve(process.env.KREA2_GALLERY_DIR);
-    return path.join(path.dirname(app.getPath('exe')), GALLERY_DIR_NAME);
+    return path.join(DATA_ROOT, GALLERY_DIR_NAME);
+  }
+
+  function resolveModelRoot() {
+    if (process.env.KREA2_MODEL_ROOT) return path.resolve(process.env.KREA2_MODEL_ROOT);
+    if (EDITION === 'builtin') {
+      const own = path.join(EXE_DIR, 'diffusion_models');
+      if (!fs.existsSync(own)) {
+        const siblingFull = path.resolve(EXE_DIR, '..', 'K-图鉴');
+        if (fs.existsSync(path.join(siblingFull, 'diffusion_models'))) return siblingFull;
+      }
+    }
+    return DATA_ROOT;
+  }
+
+  function readJsonFile(filePath, fallback) {
+    try {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      return fallback;
+    }
+  }
+
+  function writeJsonFile(filePath, value) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = filePath + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
+    fs.renameSync(tmp, filePath);
+  }
+
+  function settingsFilePath() {
+    return path.join(dataDir, 'settings.json');
+  }
+
+  function loadSettings() {
+    const raw = readJsonFile(settingsFilePath(), {});
+    const resolution = resolveResolution(
+      raw && raw.defaultRatio ? String(raw.defaultRatio) : DEFAULT_RATIO_ID,
+      raw && raw.defaultSize ? String(raw.defaultSize) : DEFAULT_SIZE_KEY
+    );
+    appSettings = {
+      autoStart: raw && raw.autoStart === true,
+      closeToTray: !(raw && raw.closeToTray === false),
+      autoLaunchComfy: !!(raw && raw.autoLaunchComfy === true),
+      defaultRatio: resolution.ratio.id,
+      defaultSize: resolution.size.key,
+    };
+  }
+
+  function setAutoStart(enabled) {
+    app.setLoginItemSettings({
+      openAtLogin: !!enabled,
+      path: process.execPath,
+      args: [],
+    });
+  }
+
+  function localDateKey(date = new Date()) {
+    return (
+      date.getFullYear() +
+      '-' +
+      String(date.getMonth() + 1).padStart(2, '0') +
+      '-' +
+      String(date.getDate()).padStart(2, '0')
+    );
+  }
+
+  function cleanupStatePath() {
+    return path.join(dataDir, '.runtime', 'generation-cleanup.json');
+  }
+
+  async function runScheduledGenerationCleanup() {
+    if (!comfy) return false;
+    const today = localDateKey();
+    const state = readJsonFile(cleanupStatePath(), {});
+    if (state && state.date === today) return false;
+    const result = await comfy.clearResults();
+    writeJsonFile(cleanupStatePath(), { date: today, cleanedAt: Date.now() });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('comfy:results-cleared', {
+        date: today,
+        count: result && result.cleared ? result.cleared : 0,
+      });
+    }
+    return true;
+  }
+
+  function syncTray() {
+    if (appSettings.closeToTray) {
+      createTray();
+    } else if (tray) {
+      tray.destroy();
+      tray = null;
+    }
   }
 
   function mimeForFile(name) {
@@ -294,7 +416,7 @@ if (!app.requestSingleInstanceLock()) {
     tray.setToolTip(APP_NAME);
     tray.setContextMenu(
       Menu.buildFromTemplate([
-        { label: '打开 Krea2图鉴', click: () => showMainWindow() },
+        { label: '打开 ' + APP_NAME, click: () => showMainWindow() },
         { type: 'separator' },
         { label: '退出', click: () => quitApp() },
       ])
@@ -306,6 +428,10 @@ if (!app.requestSingleInstanceLock()) {
   function onWindowClose(event) {
     if (isQuitting) return;
     event.preventDefault();
+    if (!appSettings.closeToTray) {
+      quitApp();
+      return;
+    }
     if (mainWindow) mainWindow.hide();
   }
 
@@ -471,6 +597,7 @@ if (!app.requestSingleInstanceLock()) {
       if (!unique.length) throw new Error('请先选择要删除的图片');
       if (unique.length > 5000) throw new Error('一次删除的图片过多');
       let deleted = 0;
+      const deletedNames = [];
       const failed = [];
       for (const name of unique) {
         const filePath = path.join(galleryDir, name);
@@ -481,6 +608,7 @@ if (!app.requestSingleInstanceLock()) {
         try {
           await fs.promises.unlink(filePath);
           deleted += 1;
+          deletedNames.push(name);
         } catch (err) {
           if (err && err.code === 'ENOENT') continue;
           failed.push({ name, error: err && err.message ? err.message : String(err) });
@@ -491,6 +619,10 @@ if (!app.requestSingleInstanceLock()) {
       try {
         const result = await renumberGallery(galleryDir);
         renamed = result.renamed.length;
+        if (comfy) {
+          comfy.handleGalleryRemoved(deletedNames);
+          comfy.handleGalleryRenamed(result.renamed);
+        }
       } catch (err) {
         renameError = err && err.message ? err.message : String(err);
       }
@@ -517,16 +649,101 @@ if (!app.requestSingleInstanceLock()) {
       return {};
     });
 
+    handle('app:openExternal', async (payload) => {
+      const url = String((payload && payload.url) || '');
+      if (!/^https:\/\/github\.com\/smsw12\/Krea2-Atlas(?:[\/?#]|$)/i.test(url)) {
+        throw new Error('不支持的链接');
+      }
+      await shell.openExternal(url);
+      return {};
+    });
+
+    handle('media:read', async (payload) => {
+      const name = String((payload && payload.name) || '');
+      if (!isSafeMediaName(name)) throw new Error('媒体文件名无效');
+      const filePath = path.join(mediaDir, name);
+      if (!filePath.startsWith(mediaDir + path.sep) || !fs.existsSync(filePath)) {
+        throw new Error('图片不存在');
+      }
+      const stat = await fs.promises.stat(filePath);
+      if (!stat.isFile() || stat.size > MAX_MEDIA_BYTES) throw new Error('图片不存在或过大');
+      const bytes = await fs.promises.readFile(filePath);
+      const mime = mimeForFile(name);
+      return {
+        name,
+        mime,
+        dataUrl: `data:${mime};base64,${bytes.toString('base64')}`,
+      };
+    });
+
+    handle('settings:get', async () => ({ settings: { ...appSettings }, edition: EDITION }));
+    handle('settings:update', async (payload) => {
+      const input = payload && typeof payload === 'object' ? payload : {};
+      if (Object.prototype.hasOwnProperty.call(input, 'autoStart')) {
+        const next = !!input.autoStart;
+        setAutoStart(next);
+        appSettings.autoStart = next;
+      }
+      if (Object.prototype.hasOwnProperty.call(input, 'closeToTray')) {
+        appSettings.closeToTray = !!input.closeToTray;
+      }
+      if (Object.prototype.hasOwnProperty.call(input, 'autoLaunchComfy')) {
+        appSettings.autoLaunchComfy = !!input.autoLaunchComfy;
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(input, 'defaultRatio') ||
+        Object.prototype.hasOwnProperty.call(input, 'defaultSize')
+      ) {
+        const resolution = resolveResolution(
+          Object.prototype.hasOwnProperty.call(input, 'defaultRatio')
+            ? String(input.defaultRatio || '')
+            : appSettings.defaultRatio,
+          Object.prototype.hasOwnProperty.call(input, 'defaultSize')
+            ? String(input.defaultSize || '')
+            : appSettings.defaultSize
+        );
+        appSettings.defaultRatio = resolution.ratio.id;
+        appSettings.defaultSize = resolution.size.key;
+      }
+      writeJsonFile(settingsFilePath(), appSettings);
+      syncTray();
+      return { settings: { ...appSettings }, edition: EDITION };
+    });
+
     handle('comfy:status', async () => comfy.status());
     handle('comfy:prepare', async () => comfy.prepare());
-    handle('comfy:workflows', async (payload) => comfy.listWorkflows(payload));
-    handle('comfy:configure', async (payload) => comfy.configure(payload));
+    handle('comfy:workflows', async (payload) => {
+      const res = await comfy.listWorkflows(payload);
+      return {
+        ...res,
+        defaultRatio: appSettings.defaultRatio,
+        defaultSize: appSettings.defaultSize,
+      };
+    });
     handle('comfy:generate', async (payload) => comfy.generate(payload));
     handle('comfy:cancel', async () => comfy.cancel());
     handle('comfy:saveToGallery', async (payload) => comfy.saveToGallery(payload && payload.id));
+    handle('comfy:galleryStatus', async (payload) => comfy.galleryStatus(payload && payload.id));
+    handle('comfy:removeFromGallery', async (payload) => comfy.removeFromGallery(payload && payload.id));
     handle('comfy:adopt', async (payload) => comfy.adopt(payload && payload.id));
     handle('comfy:deleteResult', async (payload) => comfy.deleteResult(payload && payload.id));
     handle('comfy:clearResults', async () => comfy.clearResults());
+    handle('comfy:results', async () => ({ results: comfy.getResults() }));
+    if (EDITION === 'full') {
+      handle('comfy:configure', async (payload) => comfy.configure(payload));
+    }
+
+    handle('ai:status', async () => ai.status());
+    handle('ai:configure', async (payload) => {
+      const status = await ai.configure(payload);
+      return { ai: status };
+    });
+    handle('ai:options', async (payload) => {
+      const status = ai.updateOptions(payload);
+      return { ai: status };
+    });
+    handle('ai:optimize', async (payload) => ai.optimize(payload));
+    handle('ai:balance', async () => ai.fetchBalance());
 
     ipcMain.on('app:set-dirty', (_event, value) => {
       rendererDirty = !!value;
@@ -569,12 +786,33 @@ if (!app.requestSingleInstanceLock()) {
       galleryDir,
       library,
       resourcesDir: __dirname,
+      edition: EDITION,
+      modelRoot: resolveModelRoot(),
     });
     await comfy.init();
+    ai = new AiService({ dataDir });
+    ai.init();
+    loadSettings();
+    if (appSettings.autoStart) {
+      try {
+        setAutoStart(true);
+      } catch {
+        /* 开机自启登记失败不影响软件使用 */
+      }
+    }
+    await runScheduledGenerationCleanup().catch(() => {});
+    cleanupTimer = setInterval(() => {
+      void runScheduledGenerationCleanup().catch(() => {});
+    }, 30 * 1000);
     registerMediaProtocol();
     registerIpc();
     createWindow();
-    createTray();
+    syncTray();
+    if (appSettings.autoLaunchComfy) {
+      void comfy.prepare().catch((err) => {
+        console.error('自动拉起 ComfyUI 实例失败：', err && err.message ? err.message : err);
+      });
+    }
 
     app.on('activate', () => {
       showMainWindow();
@@ -586,9 +824,20 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('will-quit', () => {
+    if (cleanupTimer) {
+      clearInterval(cleanupTimer);
+      cleanupTimer = null;
+    }
     if (tray) {
       tray.destroy();
       tray = null;
+    }
+    if (comfy) {
+      try {
+        comfy.shutdownLaunched();
+      } catch {
+        /* ignore */
+      }
     }
   });
 

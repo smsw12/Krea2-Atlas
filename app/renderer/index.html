@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' krea-media: data: blob:; font-src 'self' data:; connect-src 'self' krea-media:;">
-  <title>Krea2图鉴</title>
+  <title>K-图鉴</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -22,8 +22,8 @@
           <img src="logo.png" alt="">
         </div>
         <div class="brand-copy">
-          <h1>Krea2图鉴</h1>
-          <p>KREA2 ATLAS · 图片与提示词收藏</p>
+          <h1>K-图鉴</h1>
+          <p>K-ATLAS · 图片与提示词收藏</p>
         </div>
       </div>
       <div class="search-box" role="search">
@@ -42,6 +42,10 @@
         <button class="soft-btn" id="openGenBtn" type="button" title="生图">
           <svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.9L18.7 9.7l-4.9 1.8L12 16.4l-1.8-4.9L5.3 9.7l4.9-1.8L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/></svg>
           生图
+        </button>
+        <button class="soft-btn" id="openSettingsBtn" type="button" title="设置">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"/></svg>
+          设置
         </button>
       </div>
     </header>
@@ -92,7 +96,7 @@
         <section class="part" id="partCover">
           <header class="part-head">
             <div class="part-title"><span class="idx">01</span><h2>封面</h2></div>
-            <p>优先从画廊选择图片，拖动取景框截取方形封面（建议以人脸为主体）</p>
+            <p>只能从本案例的图片展示中选择图片，拖动取景框截取方形封面（建议以人脸为主体）</p>
           </header>
           <div class="cover-editor">
             <button class="cover-slot" id="coverSlot" type="button" title="点击选择封面图片">
@@ -111,10 +115,9 @@
                 <span class="mini-label">封面提示</span>
                 <p>封面会按 <b>1 : 1</b> 裁成方形，并保存为 512 × 512 的 JPG。拖动图片调整位置，用滚轮或滑块放大缩小。</p>
               </div>
-              <button class="soft-btn" id="changeCoverBtn" type="button">选择封面图片</button>
+              <button class="soft-btn" id="changeCoverBtn" type="button">从本案例图片选择封面</button>
             </div>
           </div>
-          <input id="coverFileInput" type="file" accept="image/*" hidden>
         </section>
 
         <section class="part" id="partGallery">
@@ -294,6 +297,14 @@
   <!-- 图片放大预览 -->
   <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="图片预览">
     <img id="lightboxImg" alt="图片预览">
+    <button class="lightbox-nav prev" id="lightboxPrevBtn" type="button" title="上一张" aria-label="上一张图片">
+      <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+    </button>
+    <button class="lightbox-nav next" id="lightboxNextBtn" type="button" title="下一张" aria-label="下一张图片">
+      <svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+    </button>
+    <div class="lightbox-counter" id="lightboxCounter"></div>
+    <p class="lightbox-hint">滚轮缩放 · 按住拖动平移 · ← / → 切换图片</p>
     <button class="lightbox-close" id="lightboxCloseBtn" type="button" title="关闭预览">
       <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
     </button>
@@ -320,30 +331,58 @@
           <p id="genInstanceText">正在检测 ComfyUI…</p>
         </div>
         <div class="gallery-bar-actions">
-          <button class="soft-btn" id="genConfigToggleBtn" type="button" title="手动配置 ComfyUI 地址或安装目录">手动配置</button>
-          <button class="soft-btn" id="genReconnectBtn" type="button" data-conn-state="off" title="检测并拉起 Krea2 实例"><span class="gen-conn-light" aria-hidden="true"></span><span>启动 / 连接</span></button>
+          <button class="soft-btn" id="genExternalToggleBtn" type="button" title="配置外部 ComfyUI 地址" hidden>外部设置</button>
+          <button class="soft-btn" id="genReconnectBtn" type="button" data-conn-state="off" title="检测并拉起当前选择的 ComfyUI 实例"><span class="gen-conn-light" aria-hidden="true"></span><span>启动 / 连接</span></button>
         </div>
       </header>
-      <div class="gen-config" id="genConfigPanel" hidden>
-        <label class="gen-config-field">ComfyUI 地址
-          <input id="genConfigUrl" type="text" placeholder="http://127.0.0.1:8188" autocomplete="off" spellcheck="false">
+      <div class="gen-config" id="genExternalPanel" hidden>
+        <label class="gen-config-field">外部 ComfyUI 地址
+          <input id="genExternalUrl" type="text" placeholder="http://127.0.0.1:8188" autocomplete="off" spellcheck="false">
         </label>
-        <label class="gen-config-field">安装目录（可选）
-          <input id="genConfigDir" type="text" placeholder="D:\Comfy-Desktop\ComfyUI-Installs\Krea2" autocomplete="off" spellcheck="false">
-        </label>
-        <button class="primary-btn" id="genConfigSaveBtn" type="button">保存并连接</button>
-        <span class="gen-config-note">地址留空会自动检测名字含 Krea 的 ComfyUI 桌面端实例</span>
+        <button class="primary-btn" id="genExternalSaveBtn" type="button">保存并连接</button>
+        <button class="ghost-btn" id="genExternalClearBtn" type="button">改回内置</button>
+        <span class="gen-config-note">仅适配常见基础节点（加载模型、LoRA、提示词、空 Latent/分辨率选择器、采样器、VAE 解码、保存图像），特殊节点的工作流可能不支持。</span>
       </div>
       <div class="gen-body">
         <div class="gen-main">
-          <div class="gen-workflow-row">
+          <div class="gen-workflow-row" id="genWorkflowRow">
             <label for="genWorkflowSelect">工作流</label>
             <select id="genWorkflowSelect" class="gen-select"></select>
             <button class="soft-btn tiny" id="genReloadWorkflowsBtn" type="button">刷新列表</button>
           </div>
+          <p class="gen-workflow-warn" id="genWorkflowWarn" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3L12 4z"/><path d="M12 10v4M12 17.2v.1"/></svg>
+            <span id="genWorkflowWarnText"></span>
+          </p>
           <div class="gen-prompt-head">
             <span class="gen-prompt-head-title">提示词</span>
-            <button class="soft-btn tiny" id="genImportPromptBtn" type="button">导入提示词</button>
+            <div class="gen-prompt-actions">
+              <button class="soft-btn tiny" id="genOptimizeBtn" type="button" title="用 DeepSeek 整理并扩写提示词（不改动 Lora 激活词）">一键优化</button>
+              <button class="soft-btn tiny" id="genImportPromptBtn" type="button">导入提示词</button>
+            </div>
+          </div>
+          <div class="gen-ai-row">
+            <div class="gen-ai-item">
+              <span class="gen-ai-label">优化模型</span>
+              <div class="gen-model-picker">
+                <button class="soft-btn gen-model-btn" id="genModelBtn" type="button" aria-haspopup="listbox" aria-expanded="false">未配置模型</button>
+                <div class="gen-model-menu" id="genModelMenu" role="listbox" hidden></div>
+              </div>
+            </div>
+            <div class="gen-ai-item gen-ai-effort">
+              <span class="gen-ai-label">深度思考强度</span>
+              <div class="gen-effort-bar" id="genEffortBar" role="radiogroup" aria-label="深度思考强度" title="点击选择，或按住横向拖动调整深度思考强度">
+                <span class="gen-effort-indicator" id="genEffortIndicator" aria-hidden="true"></span>
+                <button type="button" data-effort="Off" role="radio" aria-checked="false" title="关闭：不开启深度思考，可能有很小概率不准确遵照指令">关闭</button>
+                <button type="button" data-effort="Low" role="radio" aria-checked="false" title="低：消耗较少 tokens">低</button>
+                <button type="button" data-effort="High" role="radio" aria-checked="false" title="高：思考更充分，消耗更多 tokens">高</button>
+                <button type="button" data-effort="Max" role="radio" aria-checked="false" title="最大：极度消耗 tokens">最大</button>
+              </div>
+            </div>
+            <div class="gen-ai-extra">
+              <span class="gen-ai-meta" id="genAiBalance" title="DeepSeek 账户余额">余额 —</span>
+              <span class="gen-ai-meta gen-ai-token" id="genAiTokens" title="本次一键优化的 Token 消耗">本次 — tokens</span>
+            </div>
           </div>
           <div class="gen-prompt-grid">
             <div class="gen-field">
@@ -355,6 +394,10 @@
               <textarea id="genNegativeInput" class="gen-textarea" placeholder="输入不想出现的内容…" spellcheck="false"></textarea>
             </div>
           </div>
+          <p class="gen-workflow-warn" id="genPromptWarn" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3L12 4z"/><path d="M12 10v4M12 17.2v.1"/></svg>
+            <span id="genPromptWarnText"></span>
+          </p>
           <div class="gen-controls">
             <div class="gen-control">
               <label for="genRatioSelect">比例</label>
@@ -391,7 +434,7 @@
           <div class="gen-preview-meta" id="genPreviewMeta" hidden></div>
           <div class="gen-actions" id="genActions" hidden>
             <button class="primary-btn" id="genSaveGalleryBtn" type="button">保存到画廊</button>
-            <button class="soft-btn" id="genToCaseBtn" type="button">存为案例</button>
+            <button class="soft-btn" id="genToCaseBtn" type="button">添加案例</button>
           </div>
         </div>
       </div>
@@ -455,6 +498,161 @@
     </section>
   </div>
 
+  <!-- 设置 -->
+  <div class="overlay overlay-top" id="settingsOverlay" role="dialog" aria-modal="true" aria-label="设置">
+    <section class="settings-panel glass">
+      <header class="gallery-bar">
+        <button class="icon-btn" id="settingsBackBtn" type="button" title="返回" aria-label="返回">
+          <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div class="gallery-title-wrap">
+          <h2 id="settingsTitle">设置</h2>
+          <p id="settingsSubtitle">使用信息与基本偏好</p>
+        </div>
+      </header>
+      <div class="settings-body">
+        <div class="settings-main-view" id="settingsMainView">
+        <section class="settings-card" aria-label="公告">
+          <h3 class="settings-card-title">公告</h3>
+          <div class="settings-notice" id="settingsNotice">
+            <div class="settings-notice-item settings-notice-pinned" id="pinnedNotice">
+              <span class="settings-notice-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.9L18.7 9.7l-4.9 1.8L12 16.4l-1.8-4.9L5.3 9.7l4.9-1.8L12 3z"/></svg>
+              </span>
+              <div>
+                <strong id="pinnedNoticeTitle"></strong>
+                <p id="pinnedNoticeText"></p>
+              </div>
+            </div>
+            <div class="settings-notice-item">
+              <span class="settings-notice-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.9L18.7 9.7l-4.9 1.8L12 16.4l-1.8-4.9L5.3 9.7l4.9-1.8L12 3z"/></svg>
+              </span>
+              <div>
+                <strong>当前只制作了Krea2的联动模块</strong>
+                <p>当前只制作 Krea2 单一工作流，其余内容请等待后续更新。K-图鉴负责图片收藏，并通过联动模块调用 ComfyUI 进行文生图。</p>
+              </div>
+            </div>
+            <div class="settings-notice-item">
+              <span class="settings-notice-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg>
+              </span>
+              <div>
+                <strong>生图预览每天 0 点自动清理</strong>
+                <p>清理只会移除“生图”页面的预览列表和临时预览文件；已经保存到画廊或案例中的图片不会受影响。电脑未开机时，会在下次启动后执行清理。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-card" aria-label="基本设置">
+          <h3 class="settings-card-title">基本设置</h3>
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <strong>开机自动启动</strong>
+              <span>登录 Windows 后自动打开 K-图鉴</span>
+            </div>
+            <label class="settings-switch" title="开机自动启动">
+              <input id="autoStartInput" type="checkbox" role="switch" aria-label="开机自动启动">
+              <span class="settings-switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <strong>关闭到托盘</strong>
+              <span>开启后，点击关闭按钮会最小化到系统托盘继续在后台运行</span>
+            </div>
+            <label class="settings-switch" title="关闭到托盘">
+              <input id="closeToTrayInput" type="checkbox" role="switch" aria-label="关闭到托盘">
+              <span class="settings-switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <strong>自动启动内置 ComfyUI</strong>
+              <span>开启后，软件启动时会自动启动内置 ComfyUI；关闭后，可在生图页点击“启动 / 连接”手动启动</span>
+            </div>
+            <label class="settings-switch" title="自动启动内置 ComfyUI">
+              <input id="autoLaunchComfyInput" type="checkbox" role="switch" aria-label="自动启动内置 ComfyUI">
+              <span class="settings-switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <strong>默认比例</strong>
+              <span>打开生图页时默认使用的画面比例</span>
+            </div>
+            <select id="defaultRatioSelect" class="gen-select settings-select"></select>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-text">
+              <strong>默认分辨率</strong>
+              <span>切换比例时优先沿用该档位，打开生图页时默认选中</span>
+            </div>
+            <select id="defaultSizeSelect" class="gen-select settings-select"></select>
+          </div>
+        </section>
+
+        <section class="settings-card" aria-label="供应商">
+          <div class="settings-card-head">
+            <h3 class="settings-card-title">供应商</h3>
+            <button class="soft-btn tiny" id="addProviderBtn" type="button">＋ 添加供应商</button>
+          </div>
+          <div class="provider-list" id="providerList"></div>
+          <p class="settings-field-hint" id="providerEmptyHint" hidden>还没有添加 AI 供应商，点击右上角“添加供应商”填写名称、接口 URL 与 API Key。</p>
+        </section>
+
+        <section class="settings-card" aria-label="关于">
+          <div class="settings-about">
+            <div class="settings-about-text">
+              <strong>K-图鉴</strong>
+              <span>开源页面与版本下载：smsw12/Krea2-Atlas</span>
+            </div>
+            <button class="soft-btn" id="githubLinkBtn" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6-6"/><path d="M11 6h7v7"/><path d="M18 13v5a2 2 0 01-2 2H7a2 2 0 01-2-2V9a2 2 0 012-2h5"/></svg>
+              打开 GitHub 页面
+            </button>
+          </div>
+        </section>
+        </div>
+
+        <div class="settings-provider-view" id="settingsProviderView" hidden>
+          <section class="settings-card" aria-label="供应商配置">
+            <div class="provider-config-head">
+              <div>
+                <h3 class="settings-card-title" id="aiProviderConfigTitle">添加供应商</h3>
+                <p class="settings-card-desc" id="aiProviderConfigDesc">填写供应商名称、接口 URL 与 API Key，保存后自动搜索可用模型</p>
+              </div>
+              <span class="provider-logo large" id="aiProviderLogo" hidden><img id="aiProviderLogoImg" alt=""></span>
+            </div>
+            <label class="settings-field" for="aiNameInput">
+              <span>供应商名称</span>
+              <input id="aiNameInput" type="text" maxlength="60" placeholder="例：DeepSeek" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="settings-field" for="aiBaseUrlInput">
+              <span>接口 URL</span>
+              <input id="aiBaseUrlInput" type="text" placeholder="例：https://api.deepseek.com" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="settings-field" for="aiApiKeyInput">
+              <span>API Key</span>
+              <input id="aiApiKeyInput" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false">
+            </label>
+            <p class="settings-field-hint">API Key 只保存在本机数据目录。保存时会用该接口 URL 与 Key 请求 /models 获取模型列表（需兼容 OpenAI 接口）。</p>
+            <div class="provider-config-actions">
+              <button class="ghost-btn" id="aiProviderBackBtn" type="button">返回</button>
+              <button class="primary-btn" id="aiSaveBtn" type="button">保存并搜索模型</button>
+            </div>
+            <p class="settings-provider-status" id="aiConfigStatus" role="status"></p>
+          </section>
+          <section class="settings-card" aria-label="已获取的模型">
+            <h3 class="settings-card-title">已获取的模型</h3>
+            <p class="settings-card-desc" id="aiModelsSummary">保存配置后会自动搜索可用模型。</p>
+          </section>
+        </div>
+      </div>
+    </section>
+  </div>
+
   <!-- 生图预览缩略图右键菜单 -->
   <div class="gen-thumb-menu" id="genThumbMenu" role="menu" hidden>
     <button type="button" class="gen-thumb-menu-item" id="genThumbPromptBtn" role="menuitem">填入这组提示词</button>
@@ -462,6 +660,7 @@
 
   <div class="toast-root" id="toastRoot" aria-live="polite"></div>
 
+  <script src="controls.js"></script>
   <script src="app.js"></script>
   <script src="comfy-gen.js"></script>
 </body>

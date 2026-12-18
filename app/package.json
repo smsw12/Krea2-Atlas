@@ -1,8 +1,8 @@
 {
-  "name": "krea2-atlas",
-  "productName": "Krea2图鉴",
-  "version": "1.0.0",
-  "description": "Krea2图鉴 - 本地图片案例与提示词收藏桌面应用",
-  "main": "main.cjs",
-  "private": true
+    "name":  "krea2-atlas",
+    "productName":  "K-图鉴",
+    "version":  "1.1.0",
+    "description":  "K-图鉴 - 本地图片案例与提示词收藏桌面应用",
+    "main":  "main.cjs",
+    "private":  true
 }

@@ -720,6 +720,9 @@ if (!app.requestSingleInstanceLock()) {
         defaultSize: appSettings.defaultSize,
       };
     });
+    handle('comfy:lora', async (payload) => comfy.loraState(payload));
+    handle('comfy:loraSave', async (payload) => comfy.saveLora(payload));
+    handle('comfy:loraReset', async (payload) => comfy.resetLora(payload));
     handle('comfy:generate', async (payload) => comfy.generate(payload));
     handle('comfy:cancel', async () => comfy.cancel());
     handle('comfy:saveToGallery', async (payload) => comfy.saveToGallery(payload && payload.id));

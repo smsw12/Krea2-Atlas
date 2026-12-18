@@ -21,6 +21,10 @@ const PORT_END = 8288;
 const BUILTIN_WORKFLOW_LABEL = 'Krea2 动漫生图';
 const BUILTIN_WORKFLOW_API = 'krea2-builtin-workflow-api.json';
 const SAMPLER_TYPES = new Set(['KSampler', 'KSamplerAdvanced']);
+const LORA_NODE_TYPES = new Set(['LoraLoader']);
+const LORA_FILE_EXTENSIONS = new Set(['.safetensors', '.ckpt', '.pt', '.pth', '.bin']);
+const LORA_CONFIG_FILE = 'lora-config.json';
+const LORA_BACKUP_DIR = 'lora-workflow-backups';
 const MAX_PROMPT_CHARS = 8000;
 const MAX_IMAGE_BYTES = 80 * 1024 * 1024;
 const POLL_INTERVAL_MS = 500;
@@ -259,6 +263,459 @@ function applyResolution(graph, ratio, size) {
     throw new Error('工作流里找不到可设置分辨率的节点（空 Latent 图像或分辨率选择器），暂时不支持该工作流');
   }
   return { width: Math.round(w), height: Math.round(h), applied: count };
+}
+
+function normalizeLoraEntries(value) {
+  if (!Array.isArray(value)) throw new Error('LoRA 设置格式不正确');
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    const raw = item && typeof item === 'object' ? item : {};
+    const lora = typeof raw.lora === 'string' ? raw.lora.trim() : '';
+    if (!lora) continue;
+    if (lora.length > 400) throw new Error('LoRA 文件名过长');
+    if (seen.has(lora)) throw new Error(`同一个 LoRA 不能重复添加：${lora}`);
+    seen.add(lora);
+    const model = Number(raw.model);
+    const clip = Number(raw.clip);
+    if (!Number.isFinite(model) || !Number.isFinite(clip)) {
+      throw new Error(`LoRA 强度必须是数字：${lora}`);
+    }
+    out.push({ lora, model, clip });
+  }
+  return out;
+}
+
+function multipleLoraChainError() {
+  return new Error('当前工作流有多个lora串，无法替换');
+}
+
+function loraEntryFromValues(loraRaw, modelRaw, clipRaw) {
+  const lora = typeof loraRaw === 'string' ? loraRaw.trim() : String(loraRaw || '').trim();
+  if (!lora) throw new Error('当前工作流的 LoRA 节点缺少 LoRA 名称，无法设置 LoRA');
+  const model = Number(modelRaw);
+  const clip = Number(clipRaw);
+  if (!Number.isFinite(model) || !Number.isFinite(clip)) {
+    throw new Error('当前工作流的 LoRA 节点强度无效，无法设置 LoRA');
+  }
+  return { lora, model, clip };
+}
+
+function analyzeApiLoraChain(graph) {
+  if (!graph || typeof graph !== 'object' || Array.isArray(graph)) {
+    throw new Error('无法识别工作流文件格式');
+  }
+  const loraIds = Object.keys(graph).filter((id) => {
+    const node = graph[id];
+    return node && typeof node === 'object' && LORA_NODE_TYPES.has(String(node.class_type || ''));
+  });
+  if (!loraIds.length) throw new Error('当前工作流里没有 LoRA 加载器，无法设置 LoRA');
+  const loraSet = new Set(loraIds);
+  const predModel = new Map();
+  const predClip = new Map();
+  const succModel = new Map(loraIds.map((id) => [id, []]));
+  for (const id of loraIds) {
+    const node = graph[id];
+    const inputs = node && node.inputs && typeof node.inputs === 'object' ? node.inputs : {};
+    const modelIn = Array.isArray(inputs.model) ? String(inputs.model[0]) : '';
+    const clipIn = Array.isArray(inputs.clip) ? String(inputs.clip[0]) : '';
+    if (loraSet.has(modelIn)) {
+      predModel.set(id, modelIn);
+      succModel.get(modelIn).push(id);
+    }
+    if (loraSet.has(clipIn)) predClip.set(id, clipIn);
+  }
+  const heads = loraIds.filter((id) => !predModel.has(id));
+  if (heads.length !== 1) throw multipleLoraChainError();
+  const order = [];
+  const visited = new Set();
+  let cur = heads[0];
+  while (cur) {
+    if (visited.has(cur)) throw multipleLoraChainError();
+    visited.add(cur);
+    order.push(cur);
+    const succ = succModel.get(cur) || [];
+    if (succ.length > 1) throw multipleLoraChainError();
+    cur = succ[0] || '';
+  }
+  if (order.length !== loraIds.length) throw multipleLoraChainError();
+  const entries = [];
+  for (let i = 0; i < order.length; i += 1) {
+    const id = order[i];
+    const inputs = graph[id] && graph[id].inputs ? graph[id].inputs : {};
+    if (!Array.isArray(inputs.model) || !Array.isArray(inputs.clip)) {
+      throw new Error('当前工作流的 LoRA 连接方式无法识别，无法替换');
+    }
+    const modelOrigin = String(inputs.model[0]);
+    const clipOrigin = String(inputs.clip[0]);
+    if (i === 0) {
+      if (loraSet.has(modelOrigin) || loraSet.has(clipOrigin)) throw multipleLoraChainError();
+    } else {
+      if (modelOrigin !== order[i - 1] || clipOrigin !== order[i - 1]) {
+        throw multipleLoraChainError();
+      }
+    }
+    entries.push(loraEntryFromValues(inputs.lora_name, inputs.strength_model, inputs.strength_clip));
+  }
+  const chainSet = new Set(order);
+  const tail = order[order.length - 1];
+  for (const [targetId, node] of Object.entries(graph)) {
+    if (!node || typeof node !== 'object' || !node.inputs) continue;
+    for (const value of Object.values(node.inputs)) {
+      if (!Array.isArray(value)) continue;
+      const origin = String(value[0]);
+      if (chainSet.has(origin) && !chainSet.has(String(targetId)) && origin !== tail) {
+        throw multipleLoraChainError();
+      }
+    }
+  }
+  return { order, chainSet, entries, head: order[0], tail };
+}
+
+function replaceApiLoraChain(graph, rawEntries) {
+  const info = analyzeApiLoraChain(graph);
+  const entries = normalizeLoraEntries(rawEntries);
+  const headInputs = graph[info.head].inputs || {};
+  if (!Array.isArray(headInputs.model) || !Array.isArray(headInputs.clip)) {
+    throw new Error('当前工作流的 LoRA 串缺少模型或 CLIP 输入，无法替换');
+  }
+  const upstreamModel = headInputs.model.slice();
+  const upstreamClip = headInputs.clip.slice();
+  const outgoing = [];
+  for (const [targetId, node] of Object.entries(graph)) {
+    if (!node || typeof node !== 'object' || !node.inputs) continue;
+    for (const [inputName, value] of Object.entries(node.inputs)) {
+      if (!Array.isArray(value)) continue;
+      if (String(value[0]) === info.tail && !info.chainSet.has(String(targetId))) {
+        outgoing.push({ targetId, inputName, slot: Number(value[1]) || 0 });
+      }
+    }
+  }
+  if (!outgoing.length) throw new Error('当前工作流的 LoRA 串没有连接到下游节点，无法替换');
+  for (const id of info.chainSet) delete graph[id];
+  if (!entries.length) {
+    for (const out of outgoing) {
+      const src = out.slot === 0 ? upstreamModel : upstreamClip;
+      graph[out.targetId].inputs[out.inputName] = [String(src[0]), Number(src[1]) || 0];
+    }
+    return graph;
+  }
+  let maxId = 0;
+  for (const id of Object.keys(graph)) {
+    if (/^\d+$/.test(id)) maxId = Math.max(maxId, Number(id));
+  }
+  const newIds = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    maxId += 1;
+    const id = String(maxId);
+    newIds.push(id);
+    const entry = entries[i];
+    graph[id] = {
+      class_type: 'LoraLoader',
+      inputs: {
+        model: i === 0 ? [String(upstreamModel[0]), Number(upstreamModel[1]) || 0] : [newIds[i - 1], 0],
+        clip: i === 0 ? [String(upstreamClip[0]), Number(upstreamClip[1]) || 0] : [newIds[i - 1], 1],
+        lora_name: entry.lora,
+        strength_model: entry.model,
+        strength_clip: entry.clip,
+      },
+      _meta: { title: `LoRA ${String(i + 1).padStart(2, '0')}` },
+    };
+  }
+  const newTail = newIds[newIds.length - 1];
+  for (const out of outgoing) {
+    graph[out.targetId].inputs[out.inputName] = [newTail, out.slot];
+  }
+  return graph;
+}
+
+function uiLinkId(link) {
+  return Number(Array.isArray(link) ? link[0] : link && link.id);
+}
+
+function uiLinkOrigin(link) {
+  if (Array.isArray(link)) return { id: Number(link[1]), slot: Number(link[2]) };
+  return { id: Number(link && link.origin_id), slot: Number(link && link.origin_slot) };
+}
+
+function uiLinkTarget(link) {
+  if (Array.isArray(link)) return { id: Number(link[3]), slot: Number(link[4]) };
+  return { id: Number(link && link.target_id), slot: Number(link && link.target_slot) };
+}
+
+function uiLinkType(link) {
+  return String(Array.isArray(link) ? link[5] || '' : (link && link.type) || '');
+}
+
+function uiFindLink(links, id) {
+  return links.find((link) => uiLinkId(link) === Number(id)) || null;
+}
+
+function uiInputByName(node, name) {
+  if (!node || !Array.isArray(node.inputs)) return null;
+  return node.inputs.find((item) => item && item.name === name) || null;
+}
+
+function uiLoraEntryFromNode(node) {
+  const widgets = node && node.widgets_values;
+  let lora = '';
+  let model = 1;
+  let clip = 1;
+  if (Array.isArray(widgets)) {
+    lora = widgets[0];
+    model = widgets[1];
+    clip = widgets[2];
+  } else if (widgets && typeof widgets === 'object') {
+    lora = widgets.lora_name != null ? widgets.lora_name : widgets.lora;
+    model = widgets.strength_model;
+    clip = widgets.strength_clip;
+  }
+  return loraEntryFromValues(lora, model, clip);
+}
+
+function analyzeUiLoraChain(ui) {
+  if (!ui || typeof ui !== 'object' || !Array.isArray(ui.nodes)) {
+    throw new Error('无法识别工作流文件格式');
+  }
+  const links = Array.isArray(ui.links) ? ui.links : [];
+  const loraNodes = ui.nodes.filter(
+    (node) => node && typeof node === 'object' && LORA_NODE_TYPES.has(String(node.type || ''))
+  );
+  if (!loraNodes.length) throw new Error('当前工作流里没有 LoRA 加载器，无法设置 LoRA');
+  const byId = new Map(loraNodes.map((node) => [String(node.id), node]));
+  const predModel = new Map();
+  const predClip = new Map();
+  const succModel = new Map(Array.from(byId.keys()).map((id) => [id, []]));
+  for (const node of loraNodes) {
+    const id = String(node.id);
+    const modelInput = uiInputByName(node, 'model');
+    const clipInput = uiInputByName(node, 'clip');
+    if (!modelInput || modelInput.link == null || !clipInput || clipInput.link == null) {
+      throw new Error('当前工作流的 LoRA 连接方式无法识别，无法替换');
+    }
+    const modelLink = uiFindLink(links, modelInput.link);
+    const clipLink = uiFindLink(links, clipInput.link);
+    if (!modelLink || !clipLink) {
+      throw new Error('当前工作流的 LoRA 连接方式无法识别，无法替换');
+    }
+    const modelOrigin = String(uiLinkOrigin(modelLink).id);
+    const clipOrigin = String(uiLinkOrigin(clipLink).id);
+    if (byId.has(modelOrigin)) {
+      predModel.set(id, modelOrigin);
+      succModel.get(modelOrigin).push(id);
+    }
+    if (byId.has(clipOrigin)) predClip.set(id, clipOrigin);
+  }
+  const heads = Array.from(byId.keys()).filter((id) => !predModel.has(id));
+  if (heads.length !== 1) throw multipleLoraChainError();
+  const order = [];
+  const visited = new Set();
+  let cur = heads[0];
+  while (cur) {
+    if (visited.has(cur)) throw multipleLoraChainError();
+    visited.add(cur);
+    order.push(cur);
+    const succ = succModel.get(cur) || [];
+    if (succ.length > 1) throw multipleLoraChainError();
+    cur = succ[0] || '';
+  }
+  if (order.length !== byId.size) throw multipleLoraChainError();
+  for (let i = 0; i < order.length; i += 1) {
+    const id = order[i];
+    const pred = predClip.get(id);
+    if (i === 0) {
+      if (pred) throw multipleLoraChainError();
+    } else if (pred !== order[i - 1]) {
+      throw multipleLoraChainError();
+    }
+  }
+  const chainSet = new Set(order);
+  const tail = order[order.length - 1];
+  for (const link of links) {
+    const origin = uiLinkOrigin(link);
+    const target = uiLinkTarget(link);
+    if (
+      chainSet.has(String(origin.id)) &&
+      !chainSet.has(String(target.id)) &&
+      String(origin.id) !== tail
+    ) {
+      throw multipleLoraChainError();
+    }
+  }
+  const entries = order.map((id) => uiLoraEntryFromNode(byId.get(id)));
+  return { nodes: loraNodes, links, byId, order, chainSet, entries, head: order[0], tail };
+}
+
+function replaceUiLoraChain(ui, rawEntries) {
+  const info = analyzeUiLoraChain(ui);
+  const entries = normalizeLoraEntries(rawEntries);
+  const links = ui.links;
+  const linksAreObjects = Array.isArray(links) && links.length > 0 && !!links[0] && !Array.isArray(links[0]);
+  const headNode = info.byId.get(info.head);
+  const headModelInput = uiInputByName(headNode, 'model');
+  const headClipInput = uiInputByName(headNode, 'clip');
+  const headModelLink = headModelInput ? uiFindLink(links, headModelInput.link) : null;
+  const headClipLink = headClipInput ? uiFindLink(links, headClipInput.link) : null;
+  if (!headModelLink || !headClipLink) {
+    throw new Error('当前工作流的 LoRA 串缺少模型或 CLIP 输入，无法替换');
+  }
+  const upstreamModel = { ...uiLinkOrigin(headModelLink) };
+  const upstreamClip = { ...uiLinkOrigin(headClipLink) };
+  const modelLinkType = uiLinkType(headModelLink) || 'MODEL';
+  const clipLinkType = uiLinkType(headClipLink) || 'CLIP';
+  const outgoing = [];
+  for (const link of links) {
+    const origin = uiLinkOrigin(link);
+    const target = uiLinkTarget(link);
+    if (String(origin.id) === info.tail && !info.chainSet.has(String(target.id))) {
+      outgoing.push({
+        origin,
+        target,
+        type: uiLinkType(link) || (origin.slot === 0 ? 'MODEL' : 'CLIP'),
+      });
+    }
+  }
+  if (!outgoing.length) throw new Error('当前工作流的 LoRA 串没有连接到下游节点，无法替换');
+  let maxNodeId = 0;
+  for (const node of ui.nodes) {
+    const id = Number(node && node.id);
+    if (Number.isFinite(id)) maxNodeId = Math.max(maxNodeId, id);
+  }
+  let maxLinkId = 0;
+  for (const link of links) {
+    const id = uiLinkId(link);
+    if (Number.isFinite(id)) maxLinkId = Math.max(maxLinkId, id);
+  }
+  const removedLinkIds = new Set();
+  ui.nodes = ui.nodes.filter((node) => !info.chainSet.has(String(node && node.id)));
+  ui.links = links.filter((link) => {
+    const origin = uiLinkOrigin(link);
+    const target = uiLinkTarget(link);
+    const remove =
+      info.chainSet.has(String(origin.id)) || info.chainSet.has(String(target.id));
+    if (remove) removedLinkIds.add(uiLinkId(link));
+    return !remove;
+  });
+  for (const node of ui.nodes) {
+    if (!node || !Array.isArray(node.outputs)) continue;
+    for (const out of node.outputs) {
+      if (out && Array.isArray(out.links)) {
+        out.links = out.links.filter((id) => !removedLinkIds.has(Number(id)));
+      }
+    }
+  }
+  const nodesById = new Map(ui.nodes.map((node) => [String(node.id), node]));
+  const template = JSON.parse(JSON.stringify(headNode));
+  const basePos = Array.isArray(template.pos) ? template.pos : [0, 0];
+  const newNodes = [];
+  const newIds = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    maxNodeId += 1;
+    const node = JSON.parse(JSON.stringify(template));
+    node.id = maxNodeId;
+    node.pos = [Number(basePos[0]) || 0, (Number(basePos[1]) || 0) + i * 180];
+    node.mode = 0;
+    node.flags = {};
+    if (Array.isArray(node.inputs)) node.inputs = node.inputs.map((inp) => ({ ...inp, link: null }));
+    if (Array.isArray(node.outputs)) node.outputs = node.outputs.map((out) => ({ ...out, links: [] }));
+    node.widgets_values = [entries[i].lora, entries[i].model, entries[i].clip];
+    if (node.widgets_values_named && typeof node.widgets_values_named === 'object') {
+      node.widgets_values_named = {
+        ...node.widgets_values_named,
+        lora_name: entries[i].lora,
+        strength_model: entries[i].model,
+        strength_clip: entries[i].clip,
+      };
+    }
+    node.title = `LoRA ${String(i + 1).padStart(2, '0')}`;
+    ui.nodes.push(node);
+    nodesById.set(String(node.id), node);
+    newNodes.push(node);
+    newIds.push(String(node.id));
+  }
+  const addLink = (originId, originSlot, targetId, targetSlot, type) => {
+    maxLinkId += 1;
+    const linkId = maxLinkId;
+    const link = linksAreObjects
+      ? {
+          id: linkId,
+          origin_id: Number(originId),
+          origin_slot: Number(originSlot),
+          target_id: Number(targetId),
+          target_slot: Number(targetSlot),
+          type: type || 'MODEL',
+        }
+      : [linkId, Number(originId), Number(originSlot), Number(targetId), Number(targetSlot), type || 'MODEL'];
+    ui.links.push(link);
+    const originNode = nodesById.get(String(originId));
+    if (originNode && Array.isArray(originNode.outputs)) {
+      const out = originNode.outputs[Number(originSlot)];
+      if (out) {
+        if (!Array.isArray(out.links)) out.links = [];
+        out.links.push(linkId);
+      }
+    }
+    const targetNode = nodesById.get(String(targetId));
+    if (targetNode && Array.isArray(targetNode.inputs)) {
+      const inp = targetNode.inputs[Number(targetSlot)];
+      if (inp) inp.link = linkId;
+    }
+  };
+  const findInputSlot = (node, name) => {
+    if (!node || !Array.isArray(node.inputs)) return -1;
+    return node.inputs.findIndex((inp) => inp && inp.name === name);
+  };
+  if (!newNodes.length) {
+    for (const out of outgoing) {
+      const src = out.origin.slot === 0 ? upstreamModel : upstreamClip;
+      addLink(src.id, src.slot, out.target.id, out.target.slot, out.type);
+    }
+  } else {
+    const first = newNodes[0];
+    const firstModelSlot = findInputSlot(first, 'model');
+    const firstClipSlot = findInputSlot(first, 'clip');
+    if (firstModelSlot < 0 || firstClipSlot < 0) {
+      throw new Error('当前工作流的 LoRA 节点缺少模型或 CLIP 输入，无法替换');
+    }
+    addLink(upstreamModel.id, upstreamModel.slot, first.id, firstModelSlot, modelLinkType);
+    addLink(upstreamClip.id, upstreamClip.slot, first.id, firstClipSlot, clipLinkType);
+    for (let i = 1; i < newNodes.length; i += 1) {
+      const node = newNodes[i];
+      const modelSlot = findInputSlot(node, 'model');
+      const clipSlot = findInputSlot(node, 'clip');
+      if (modelSlot < 0 || clipSlot < 0) {
+        throw new Error('当前工作流的 LoRA 节点缺少模型或 CLIP 输入，无法替换');
+      }
+      addLink(newNodes[i - 1].id, 0, node.id, modelSlot, 'MODEL');
+      addLink(newNodes[i - 1].id, 1, node.id, clipSlot, 'CLIP');
+    }
+    const last = newNodes[newNodes.length - 1];
+    for (const out of outgoing) {
+      addLink(last.id, out.origin.slot, out.target.id, out.target.slot, out.type);
+    }
+  }
+  ui.last_node_id = Math.max(Number(ui.last_node_id) || 0, maxNodeId);
+  ui.last_link_id = Math.max(Number(ui.last_link_id) || 0, maxLinkId);
+  return ui;
+}
+
+function analyzeWorkflowLora(data) {
+  if (looksLikeApiGraph(data)) return { format: 'api', ...analyzeApiLoraChain(data) };
+  if (data && typeof data === 'object' && !Array.isArray(data) && Array.isArray(data.nodes)) {
+    return { format: 'ui', ...analyzeUiLoraChain(data) };
+  }
+  throw new Error('无法识别工作流文件格式');
+}
+
+function replaceWorkflowLora(data, entries) {
+  const clone = JSON.parse(JSON.stringify(data));
+  if (looksLikeApiGraph(clone)) replaceApiLoraChain(clone, entries);
+  else if (clone && typeof clone === 'object' && !Array.isArray(clone) && Array.isArray(clone.nodes)) {
+    replaceUiLoraChain(clone, entries);
+  } else {
+    throw new Error('无法识别工作流文件格式');
+  }
+  return clone;
 }
 
 function historyErrorMessage(record) {
@@ -878,6 +1335,203 @@ class ComfyService {
     return entry;
   }
 
+  _loraConfigPath() {
+    return path.join(this.dataDir, LORA_CONFIG_FILE);
+  }
+
+  _loraBackupDir() {
+    return path.join(this.dataDir, LORA_BACKUP_DIR);
+  }
+
+  _loraBackupPath(filename) {
+    const hash = crypto.createHash('sha256').update(String(filename)).digest('hex').slice(0, 20);
+    return path.join(this._loraBackupDir(), hash + '.json');
+  }
+
+  _scanLoras() {
+    const root = path.join(this.modelRoot, 'loras');
+    const results = [];
+    const walk = (dir, rel, depth) => {
+      if (depth > 6) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (!entry || !entry.name || entry.name.startsWith('.')) continue;
+        const full = path.join(dir, entry.name);
+        const relName = rel ? rel + '/' + entry.name : entry.name;
+        if (entry.isDirectory()) walk(full, relName, depth + 1);
+        else if (
+          entry.isFile() &&
+          LORA_FILE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+        ) {
+          results.push(relName);
+        }
+      }
+    };
+    walk(root, '', 0);
+    results.sort((a, b) => a.localeCompare(b, 'zh-CN', { sensitivity: 'base' }));
+    return results;
+  }
+
+  _readBuiltinLoraConfig() {
+    const file = this._loraConfigPath();
+    if (!fs.existsSync(file)) return null;
+    const raw = readJsonSafe(file, null);
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.entries)) return null;
+    try {
+      return normalizeLoraEntries(raw.entries);
+    } catch {
+      return null;
+    }
+  }
+
+  _externalWorkflowFilename(workflowId) {
+    const id = String(workflowId || '');
+    if (!id.startsWith('user:')) throw new Error('请先选择工作流');
+    const name = id.slice(5);
+    if (
+      !name ||
+      name.length > 255 ||
+      name.includes('/') ||
+      name.includes('\\') ||
+      name.includes('..') ||
+      !/\.json$/i.test(name)
+    ) {
+      throw new Error('工作流文件名无效');
+    }
+    return name;
+  }
+
+  async _fetchExternalWorkflow(baseURL, filename) {
+    const res = await fetch(
+      joinUrl(baseURL, '/userdata/workflows%2F' + encodeURIComponent(filename)),
+      { signal: AbortSignal.timeout(10000) }
+    );
+    if (!res.ok) throw new Error(`读取工作流失败（HTTP ${res.status}）`);
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error('工作流文件不是有效的 JSON');
+    }
+  }
+
+  async _postExternalWorkflow(baseURL, filename, data) {
+    const res = await fetch(
+      joinUrl(baseURL, '/userdata/workflows%2F' + encodeURIComponent(filename)),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data, null, 2),
+        signal: AbortSignal.timeout(10000),
+      }
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(
+        `保存工作流失败（HTTP ${res.status}${text ? '：' + text.slice(0, 200) : ''}）`
+      );
+    }
+  }
+
+  async loraState(payload) {
+    const input = payload && typeof payload === 'object' ? payload : {};
+    const loras = this._scanLoras();
+    if (this.mode() === 'builtin') {
+      const entry = this.builtinWorkflowEntry();
+      const info = analyzeApiLoraChain(entry.graph);
+      const saved = this._readBuiltinLoraConfig();
+      return {
+        mode: 'builtin',
+        workflowId: 'builtin',
+        workflowName: entry.name,
+        loras,
+        entries: saved !== null ? saved : info.entries,
+        canRestore: saved !== null,
+      };
+    }
+    const workflowId = String(input.workflowId || '');
+    if (!workflowId) throw new Error('请先选择工作流');
+    const baseURL = this.externalBaseURL;
+    const health = await this.probe(baseURL, 2500);
+    if (!health.healthy) {
+      throw new Error(`外部 ComfyUI 未连接：${baseURL}（${health.error || '连接失败'}）`);
+    }
+    const filename = this._externalWorkflowFilename(workflowId);
+    const raw = await this._fetchExternalWorkflow(baseURL, filename);
+    const info = analyzeWorkflowLora(raw);
+    return {
+      mode: 'external',
+      workflowId,
+      workflowName: filename.replace(/\.json$/i, ''),
+      loras,
+      entries: info.entries,
+      canRestore: fs.existsSync(this._loraBackupPath(filename)),
+    };
+  }
+
+  async saveLora(payload) {
+    const input = payload && typeof payload === 'object' ? payload : {};
+    const entries = normalizeLoraEntries(input.entries);
+    if (this.mode() === 'builtin') {
+      const graph = this.loadBuiltinGraph();
+      replaceApiLoraChain(JSON.parse(JSON.stringify(graph)), entries);
+      writeJsonAtomic(this._loraConfigPath(), { entries });
+      return { saved: true, entries };
+    }
+    if (!entries.length) {
+      throw new Error('外部工作流至少需要保留一个 LoRA 加载器，否则无法再次识别 LoRA 串');
+    }
+    const workflowId = String(input.workflowId || '');
+    if (!workflowId) throw new Error('请先选择工作流');
+    const baseURL = this.externalBaseURL;
+    const health = await this.probe(baseURL, 2500);
+    if (!health.healthy) {
+      throw new Error(`外部 ComfyUI 未连接：${baseURL}（${health.error || '连接失败'}）`);
+    }
+    const filename = this._externalWorkflowFilename(workflowId);
+    const raw = await this._fetchExternalWorkflow(baseURL, filename);
+    const modified = replaceWorkflowLora(raw, entries);
+    const backupPath = this._loraBackupPath(filename);
+    if (!fs.existsSync(backupPath)) writeJsonAtomic(backupPath, raw);
+    await this._postExternalWorkflow(baseURL, filename, modified);
+    this.workflowGraphs = null;
+    this.workflowBase = '';
+    return { saved: true, entries };
+  }
+
+  async resetLora(payload) {
+    const input = payload && typeof payload === 'object' ? payload : {};
+    if (this.mode() === 'builtin') {
+      await fs.promises.rm(this._loraConfigPath(), { force: true }).catch(() => {});
+      const entry = this.builtinWorkflowEntry();
+      const info = analyzeApiLoraChain(entry.graph);
+      return { reset: true, entries: info.entries, canRestore: false };
+    }
+    const workflowId = String(input.workflowId || '');
+    if (!workflowId) throw new Error('请先选择工作流');
+    const baseURL = this.externalBaseURL;
+    const health = await this.probe(baseURL, 2500);
+    if (!health.healthy) {
+      throw new Error(`外部 ComfyUI 未连接：${baseURL}（${health.error || '连接失败'}）`);
+    }
+    const filename = this._externalWorkflowFilename(workflowId);
+    const backupPath = this._loraBackupPath(filename);
+    if (!fs.existsSync(backupPath)) throw new Error('没有可恢复的默认工作流');
+    const raw = readJsonSafe(backupPath, null);
+    if (!raw) throw new Error('默认工作流备份已损坏，无法恢复');
+    const info = analyzeWorkflowLora(raw);
+    await this._postExternalWorkflow(baseURL, filename, raw);
+    await fs.promises.rm(backupPath, { force: true }).catch(() => {});
+    this.workflowGraphs = null;
+    this.workflowBase = '';
+    return { reset: true, entries: info.entries, canRestore: false };
+  }
+
   async generate(payload) {
     if (this.active) throw new Error('已有图片正在生成，请先等待完成或点击取消');
     const input = payload && typeof payload === 'object' ? payload : {};
@@ -899,6 +1553,18 @@ class ComfyService {
     );
     const entry = await this.resolveWorkflowGraph(workflowId, baseURL, mode);
     const graph = JSON.parse(JSON.stringify(entry.graph));
+    if (mode === 'builtin') {
+      const savedLoras = this._readBuiltinLoraConfig();
+      if (savedLoras !== null) {
+        try {
+          replaceApiLoraChain(graph, savedLoras);
+        } catch (err) {
+          throw new Error(
+            '保存的 LoRA 设置无法应用到内置工作流：' + ((err && err.message) || String(err))
+          );
+        }
+      }
+    }
     const seed = crypto.randomBytes(4).readUInt32BE(0);
     injectPromptInputs(graph, { prompt, negativePrompt, seed });
     applyResolution(graph, ratio, size);
@@ -1305,4 +1971,9 @@ module.exports = {
   KREA2_RATIOS: RESOLUTION_RATIOS,
   sniffImageExtension,
   saveGalleryImage,
+  normalizeLoraEntries,
+  analyzeApiLoraChain,
+  replaceApiLoraChain,
+  analyzeUiLoraChain,
+  replaceUiLoraChain,
 };

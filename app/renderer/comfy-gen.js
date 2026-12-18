@@ -73,6 +73,24 @@
     genWorkflowWarnText: $('genWorkflowWarnText'),
     genPromptWarn: $('genPromptWarn'),
     genPromptWarnText: $('genPromptWarnText'),
+    genLoraToggle: $('genLoraToggle'),
+    genLoraPanel: $('genLoraPanel'),
+    genLoraIndex: $('genLoraIndex'),
+    genLoraCount: $('genLoraCount'),
+    genLoraAddBtn: $('genLoraAddBtn'),
+    genLoraPrevBtn: $('genLoraPrevBtn'),
+    genLoraNextBtn: $('genLoraNextBtn'),
+    genLoraPickerBtn: $('genLoraPickerBtn'),
+    genLoraModelDec: $('genLoraModelDec'),
+    genLoraModelInput: $('genLoraModelInput'),
+    genLoraModelInc: $('genLoraModelInc'),
+    genLoraClipDec: $('genLoraClipDec'),
+    genLoraClipInput: $('genLoraClipInput'),
+    genLoraClipInc: $('genLoraClipInc'),
+    genLoraSaveBtn: $('genLoraSaveBtn'),
+    genLoraResetBtn: $('genLoraResetBtn'),
+    genLoraListPanel: $('genLoraListPanel'),
+    genLoraSections: $('genLoraSections'),
     genModelBtn: $('genModelBtn'),
     genModelMenu: $('genModelMenu'),
     genEffortBar: $('genEffortBar'),
@@ -160,6 +178,20 @@
     aiBalanceLoading: false,
     aiBalanceError: '',
     lastTokenUsage: null,
+    lora: {
+      open: false,
+      listOpen: false,
+      loading: false,
+      saving: false,
+      loadSeq: 0,
+      mode: '',
+      workflowId: '',
+      workflowName: '',
+      loras: [],
+      entries: [],
+      index: 0,
+      canRestore: false,
+    },
   };
 
   function openOverlay(node) {
@@ -309,6 +341,316 @@
     if (typeof prompt === 'string' && prompt.trim() !== '') el.genPositiveInput.value = prompt;
     if (typeof negativePrompt === 'string' && negativePrompt.trim() !== '') {
       el.genNegativeInput.value = negativePrompt;
+    }
+  }
+
+  /* ───────── LoRA 设置 ───────── */
+
+  function currentLoraEntry() {
+    return gen.lora.entries[gen.lora.index] || null;
+  }
+
+  function loraDisplayName(name) {
+    const raw = String(name || '');
+    const base = raw.replace(/^.*\//, '');
+    const dot = base.lastIndexOf('.');
+    return dot > 0 ? base.slice(0, dot) : base;
+  }
+
+  function cloneLoraEntry(item) {
+    const raw = item && typeof item === 'object' ? item : {};
+    const model = Number(raw.model);
+    const clip = Number(raw.clip);
+    return {
+      lora: typeof raw.lora === 'string' ? raw.lora : '',
+      model: Number.isFinite(model) ? model : 1,
+      clip: Number.isFinite(clip) ? clip : 1,
+    };
+  }
+
+  function formatLoraStrength(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return '1';
+    return String(Math.round(num * 1000) / 1000);
+  }
+
+  function renderLoraList() {
+    if (!el.genLoraSections) return;
+    const L = gen.lora;
+    const container = el.genLoraSections;
+    container.replaceChildren();
+    const selectedNames = [];
+    for (const entry of L.entries) {
+      if (entry && entry.lora && !selectedNames.includes(entry.lora)) {
+        selectedNames.push(entry.lora);
+      }
+    }
+    const unselected = L.loras.filter((name) => !selectedNames.includes(name));
+    const current = currentLoraEntry();
+    if (!L.loras.length && !selectedNames.length) {
+      const empty = document.createElement('div');
+      empty.className = 'gen-lora-empty';
+      empty.textContent = 'loras 文件夹里没有检测到 LoRA 文件';
+      container.appendChild(empty);
+      return;
+    }
+    const addSection = (title, names, isSelected) => {
+      const section = document.createElement('div');
+      section.className = 'gen-lora-section';
+      const head = document.createElement('div');
+      head.className = 'gen-lora-section-title';
+      head.textContent = title;
+      const capsules = document.createElement('div');
+      capsules.className = 'gen-lora-capsules';
+      if (!names.length) {
+        const empty = document.createElement('div');
+        empty.className = 'gen-lora-empty';
+        empty.textContent = isSelected ? '还没有选择 LoRA' : '全部 LoRA 都已选择';
+        capsules.appendChild(empty);
+      }
+      for (const name of names) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className =
+          'gen-lora-capsule' +
+          (isSelected ? ' is-selected' : '') +
+          (current && current.lora === name ? ' is-current' : '');
+        btn.textContent = loraDisplayName(name);
+        btn.title = name;
+        btn.addEventListener('click', () => {
+          pickLora(name);
+        });
+        capsules.appendChild(btn);
+      }
+      section.append(head, capsules);
+      container.appendChild(section);
+    };
+    addSection('已选择', selectedNames, true);
+    addSection('未选择', unselected, false);
+  }
+
+  function renderLoraUI() {
+    const L = gen.lora;
+    if (el.genLoraToggle) {
+      el.genLoraToggle.setAttribute('aria-expanded', L.open ? 'true' : 'false');
+      el.genLoraToggle.disabled = L.loading;
+    }
+    if (el.genLoraPanel) el.genLoraPanel.hidden = !L.open;
+    if (!L.open) return;
+    const count = L.entries.length;
+    if (L.index >= count) L.index = Math.max(0, count - 1);
+    if (L.index < 0) L.index = 0;
+    const entry = currentLoraEntry();
+    const busy = L.loading || L.saving;
+    if (el.genLoraIndex) el.genLoraIndex.textContent = count ? `第${L.index + 1}条` : '第0条';
+    if (el.genLoraCount) el.genLoraCount.textContent = count ? `${L.index + 1} / ${count}` : '0 / 0';
+    if (el.genLoraPrevBtn) el.genLoraPrevBtn.disabled = busy || !entry || L.index <= 0;
+    if (el.genLoraNextBtn) el.genLoraNextBtn.disabled = busy || !entry || L.index >= count - 1;
+    if (el.genLoraAddBtn) el.genLoraAddBtn.disabled = busy;
+    if (el.genLoraPickerBtn) {
+      el.genLoraPickerBtn.disabled = busy || !entry;
+      el.genLoraPickerBtn.textContent = L.loading
+        ? '读取中…'
+        : entry && entry.lora
+          ? loraDisplayName(entry.lora)
+          : '选择 LoRA';
+      el.genLoraPickerBtn.classList.toggle('is-empty', !L.loading && (!entry || !entry.lora));
+      el.genLoraPickerBtn.title = entry && entry.lora ? entry.lora : '选择 LoRA';
+    }
+    if (el.genLoraModelInput) {
+      el.genLoraModelInput.disabled = busy || !entry;
+      if (document.activeElement !== el.genLoraModelInput) {
+        el.genLoraModelInput.value = entry ? formatLoraStrength(entry.model) : '';
+      }
+    }
+    if (el.genLoraClipInput) {
+      el.genLoraClipInput.disabled = busy || !entry;
+      if (document.activeElement !== el.genLoraClipInput) {
+        el.genLoraClipInput.value = entry ? formatLoraStrength(entry.clip) : '';
+      }
+    }
+    for (const btn of [
+      el.genLoraModelDec,
+      el.genLoraModelInc,
+      el.genLoraClipDec,
+      el.genLoraClipInc,
+    ]) {
+      if (btn) btn.disabled = busy || !entry;
+    }
+    if (el.genLoraSaveBtn) el.genLoraSaveBtn.disabled = busy;
+    if (el.genLoraResetBtn) el.genLoraResetBtn.disabled = busy || !L.canRestore;
+    if (el.genLoraListPanel) el.genLoraListPanel.hidden = !L.listOpen;
+    if (L.listOpen) renderLoraList();
+  }
+
+  async function loadLoraState() {
+    const L = gen.lora;
+    const seq = ++L.loadSeq;
+    L.loading = true;
+    renderLoraUI();
+    try {
+      const workflowId =
+        (gen.mode === 'external' ? el.genWorkflowSelect.value : '') || '';
+      const res = await api.comfyLora({ workflowId });
+      if (seq !== L.loadSeq) return;
+      if (!res || res.ok === false) throw new Error((res && res.error) || '读取 LoRA 设置失败');
+      L.mode = res.mode || gen.mode;
+      L.workflowId = res.workflowId || workflowId;
+      L.workflowName = res.workflowName || '';
+      L.loras = Array.isArray(res.loras) ? res.loras.filter((n) => typeof n === 'string') : [];
+      L.entries = Array.isArray(res.entries) ? res.entries.map(cloneLoraEntry) : [];
+      L.index = 0;
+      L.canRestore = res.canRestore === true;
+      L.loading = false;
+      renderLoraUI();
+    } catch (err) {
+      if (seq !== L.loadSeq) return;
+      L.loading = false;
+      L.entries = [];
+      L.loras = [];
+      L.canRestore = false;
+      L.index = 0;
+      const msg = errorText(err, '读取 LoRA 设置失败');
+      toast(msg, 'error');
+      setStatus(msg, 'error');
+      renderLoraUI();
+    }
+  }
+
+  function toggleLoraPanel() {
+    const L = gen.lora;
+    if (L.loading) return;
+    L.open = !L.open;
+    L.listOpen = false;
+    if (!L.open) {
+      L.loadSeq += 1;
+      L.loading = false;
+      renderLoraUI();
+      return;
+    }
+    renderLoraUI();
+    if (!api || typeof api.comfyLora !== 'function') {
+      toast('桌面接口不可用，请通过 K-图鉴.exe 启动', 'error');
+      L.open = false;
+      renderLoraUI();
+      return;
+    }
+    void loadLoraState();
+  }
+
+  function addLoraEntry() {
+    const L = gen.lora;
+    if (L.loading || L.saving) return;
+    const at = L.entries.length ? L.index + 1 : 0;
+    L.entries.splice(at, 0, { lora: '', model: 1, clip: 1 });
+    L.index = at;
+    renderLoraUI();
+  }
+
+  function pickLora(name) {
+    const L = gen.lora;
+    if (L.loading || L.saving) return;
+    const entry = currentLoraEntry();
+    if (!entry) return;
+    if (entry.lora !== name) {
+      const otherIndex = L.entries.findIndex(
+        (item, idx) => idx !== L.index && item && item.lora === name
+      );
+      if (otherIndex >= 0) {
+        const other = L.entries[otherIndex];
+        entry.lora = name;
+        entry.model = other.model;
+        entry.clip = other.clip;
+        other.lora = '';
+        other.model = 1;
+        other.clip = 1;
+      } else {
+        entry.lora = name;
+      }
+    }
+    L.listOpen = false;
+    renderLoraUI();
+  }
+
+  function adjustLoraStrength(field, delta) {
+    const L = gen.lora;
+    if (L.loading || L.saving) return;
+    const entry = currentLoraEntry();
+    if (!entry) return;
+    const cur = Number(entry[field]);
+    const base = Number.isFinite(cur) ? cur : 1;
+    entry[field] = Math.round((base + delta) * 100) / 100;
+    renderLoraUI();
+  }
+
+  async function saveLoraSettings() {
+    const L = gen.lora;
+    if (L.loading || L.saving) return;
+    if (!api || typeof api.comfyLoraSave !== 'function') {
+      toast('桌面接口不可用，请通过 K-图鉴.exe 启动', 'error');
+      return;
+    }
+    const entries = L.entries
+      .filter((item) => item && item.lora)
+      .map((item) => ({
+        lora: item.lora,
+        model: Number(item.model),
+        clip: Number(item.clip),
+      }));
+    L.saving = true;
+    renderLoraUI();
+    try {
+      const res = await api.comfyLoraSave({
+        workflowId: (L.mode === 'external' ? el.genWorkflowSelect.value : '') || '',
+        entries,
+      });
+      if (!res || res.ok === false) throw new Error((res && res.error) || '保存 LoRA 设置失败');
+      L.entries = Array.isArray(res.entries) ? res.entries.map(cloneLoraEntry) : entries.map(cloneLoraEntry);
+      L.index = 0;
+      L.canRestore = true;
+      L.saving = false;
+      renderLoraUI();
+      toast('LoRA 设置已保存', 'success');
+    } catch (err) {
+      L.saving = false;
+      const msg = errorText(err, '保存 LoRA 设置失败');
+      if (/多个lora串/.test(msg)) {
+        L.open = false;
+        L.listOpen = false;
+      }
+      toast(msg, 'error');
+      setStatus(msg, 'error');
+      renderLoraUI();
+    }
+  }
+
+  async function resetLoraSettings() {
+    const L = gen.lora;
+    if (L.loading || L.saving || !L.canRestore) return;
+    if (!api || typeof api.comfyLoraReset !== 'function') {
+      toast('桌面接口不可用，请通过 K-图鉴.exe 启动', 'error');
+      return;
+    }
+    L.saving = true;
+    renderLoraUI();
+    try {
+      const res = await api.comfyLoraReset({
+        workflowId: (L.mode === 'external' ? el.genWorkflowSelect.value : '') || '',
+      });
+      if (!res || res.ok === false) throw new Error((res && res.error) || '恢复默认 LoRA 设置失败');
+      L.entries = Array.isArray(res.entries) ? res.entries.map(cloneLoraEntry) : [];
+      L.index = 0;
+      L.canRestore = res.canRestore === true;
+      L.saving = false;
+      L.listOpen = false;
+      renderLoraUI();
+      toast('已恢复默认 LoRA 设置', 'success');
+    } catch (err) {
+      L.saving = false;
+      const msg = errorText(err, '恢复默认 LoRA 设置失败');
+      toast(msg, 'error');
+      setStatus(msg, 'error');
+      renderLoraUI();
     }
   }
 
@@ -908,6 +1250,7 @@
     fillRatios(res.ratios, res.defaultRatio, res.defaultSize, resetChoices);
     updateWorkflowWarning();
     if (el.genWorkflowRow) el.genWorkflowRow.hidden = res.mode === 'builtin';
+    if (gen.lora.open) void loadLoraState();
     if (res.mode === 'builtin') {
       setInstanceText('已连接内置 ComfyUI · 使用内置工作流');
     } else if (res.instance) {
@@ -1685,6 +2028,7 @@
       updateWorkflowWarning();
       updateButtons();
       await ensureConnected(false, true, false);
+      if (gen.lora.open) void loadLoraState();
     } catch (err) {
       const msg = errorText(err, '保存配置失败');
       setStatus(msg, 'error');
@@ -1706,6 +2050,7 @@
       updateButtons();
       setStatus('已改回内置 ComfyUI');
       await ensureConnected(false, true, false);
+      if (gen.lora.open) void loadLoraState();
     } catch (err) {
       const msg = errorText(err, '切换失败');
       setStatus(msg, 'error');
@@ -1776,6 +2121,11 @@
     }
     closeThumbMenu();
     closeModelMenu();
+    gen.lora.open = false;
+    gen.lora.listOpen = false;
+    gen.lora.loadSeq += 1;
+    gen.lora.loading = false;
+    renderLoraUI();
     closeOverlay(el.genOverlay);
     gen.open = false;
     closeCaseChooser();
@@ -1938,7 +2288,79 @@
     });
     el.genWorkflowSelect.addEventListener('change', () => {
       updateWorkflowWarning();
+      if (gen.lora.open) {
+        gen.lora.listOpen = false;
+        void loadLoraState();
+      }
     });
+    if (el.genLoraToggle) {
+      el.genLoraToggle.addEventListener('click', toggleLoraPanel);
+    }
+    if (el.genLoraAddBtn) {
+      el.genLoraAddBtn.addEventListener('click', addLoraEntry);
+    }
+    if (el.genLoraPrevBtn) {
+      el.genLoraPrevBtn.addEventListener('click', () => {
+        if (gen.lora.index <= 0) return;
+        gen.lora.index -= 1;
+        renderLoraUI();
+      });
+    }
+    if (el.genLoraNextBtn) {
+      el.genLoraNextBtn.addEventListener('click', () => {
+        if (gen.lora.index >= gen.lora.entries.length - 1) return;
+        gen.lora.index += 1;
+        renderLoraUI();
+      });
+    }
+    if (el.genLoraPickerBtn) {
+      el.genLoraPickerBtn.addEventListener('click', () => {
+        if (gen.lora.loading || gen.lora.saving) return;
+        gen.lora.listOpen = !gen.lora.listOpen;
+        renderLoraUI();
+      });
+    }
+    if (el.genLoraModelDec) {
+      el.genLoraModelDec.addEventListener('click', () => adjustLoraStrength('model', -0.01));
+    }
+    if (el.genLoraModelInc) {
+      el.genLoraModelInc.addEventListener('click', () => adjustLoraStrength('model', 0.01));
+    }
+    if (el.genLoraClipDec) {
+      el.genLoraClipDec.addEventListener('click', () => adjustLoraStrength('clip', -0.01));
+    }
+    if (el.genLoraClipInc) {
+      el.genLoraClipInc.addEventListener('click', () => adjustLoraStrength('clip', 0.01));
+    }
+    const bindLoraStrengthInput = (input, field) => {
+      if (!input) return;
+      input.addEventListener('input', () => {
+        const entry = currentLoraEntry();
+        if (!entry) return;
+        const raw = input.value.trim();
+        const num = Number(raw);
+        if (raw !== '' && Number.isFinite(num)) entry[field] = num;
+      });
+      input.addEventListener('change', () => renderLoraUI());
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          input.blur();
+        }
+      });
+    };
+    bindLoraStrengthInput(el.genLoraModelInput, 'model');
+    bindLoraStrengthInput(el.genLoraClipInput, 'clip');
+    if (el.genLoraSaveBtn) {
+      el.genLoraSaveBtn.addEventListener('click', () => {
+        void saveLoraSettings();
+      });
+    }
+    if (el.genLoraResetBtn) {
+      el.genLoraResetBtn.addEventListener('click', () => {
+        void resetLoraSettings();
+      });
+    }
     el.genGenerateBtn.addEventListener('click', () => {
       void generateNow();
     });
@@ -2076,6 +2498,7 @@
   bindEvents();
   bindResultsCleared();
   updateButtons();
+  renderLoraUI();
   if (el.genExternalToggleBtn) el.genExternalToggleBtn.hidden = EDITION !== 'full';
   if (api && typeof api.settingsGet === 'function') {
     api

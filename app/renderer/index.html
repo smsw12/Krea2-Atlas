@@ -398,6 +398,47 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3L12 4z"/><path d="M12 10v4M12 17.2v.1"/></svg>
             <span id="genPromptWarnText"></span>
           </p>
+          <div class="gen-lora-row">
+            <button class="soft-btn" id="genLoraToggle" type="button" aria-expanded="false">设置lora</button>
+          </div>
+          <div class="gen-lora-panel" id="genLoraPanel" hidden>
+            <div class="gen-lora-box">
+              <div class="gen-lora-head">
+                <span class="gen-lora-index" id="genLoraIndex">第1条</span>
+                <button class="gen-lora-add" id="genLoraAddBtn" type="button" title="在当前条后添加 LoRA" aria-label="在当前条后添加 LoRA">+</button>
+              </div>
+              <div class="gen-lora-nav">
+                <button class="gen-lora-nav-btn" id="genLoraPrevBtn" type="button" title="上一条" aria-label="上一条">‹</button>
+                <span class="gen-lora-count" id="genLoraCount">1 / 1</span>
+                <button class="gen-lora-nav-btn" id="genLoraNextBtn" type="button" title="下一条" aria-label="下一条">›</button>
+              </div>
+              <button class="gen-lora-picker" id="genLoraPickerBtn" type="button" title="选择 LoRA">选择 LoRA</button>
+              <div class="gen-lora-strength-row">
+                <span class="gen-lora-strength-label">模型强度</span>
+                <div class="gen-lora-stepper">
+                  <button class="gen-lora-step" id="genLoraModelDec" type="button" aria-label="模型强度减少 0.01">−</button>
+                  <input class="gen-lora-value" id="genLoraModelInput" type="number" step="0.01" inputmode="decimal" aria-label="模型强度">
+                  <button class="gen-lora-step" id="genLoraModelInc" type="button" aria-label="模型强度增加 0.01">+</button>
+                </div>
+              </div>
+              <div class="gen-lora-strength-row">
+                <span class="gen-lora-strength-label">Clip 强度</span>
+                <div class="gen-lora-stepper">
+                  <button class="gen-lora-step" id="genLoraClipDec" type="button" aria-label="Clip 强度减少 0.01">−</button>
+                  <input class="gen-lora-value" id="genLoraClipInput" type="number" step="0.01" inputmode="decimal" aria-label="Clip 强度">
+                  <button class="gen-lora-step" id="genLoraClipInc" type="button" aria-label="Clip 强度增加 0.01">+</button>
+                </div>
+              </div>
+              <div class="gen-lora-actions">
+                <button class="primary-btn gen-lora-save" id="genLoraSaveBtn" type="button">保存</button>
+                <button class="soft-btn tiny" id="genLoraResetBtn" type="button">恢复默认</button>
+              </div>
+            </div>
+            <div class="gen-lora-list-panel" id="genLoraListPanel" hidden>
+              <div class="gen-lora-list-title">选择 LoRA</div>
+              <div class="gen-lora-sections" id="genLoraSections"></div>
+            </div>
+          </div>
           <div class="gen-controls">
             <div class="gen-control">
               <label for="genRatioSelect">比例</label>

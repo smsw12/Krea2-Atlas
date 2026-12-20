@@ -319,20 +319,54 @@
     </div>
   </div>
 
+  <!-- 工作流命名 -->
+  <div class="overlay overlay-top modal-layer" id="genWorkflowNameOverlay" role="dialog" aria-modal="true" aria-labelledby="genWorkflowNameTitle">
+    <div class="modal glass">
+      <h3 id="genWorkflowNameTitle">新建工作流</h3>
+      <p id="genWorkflowNameText"></p>
+      <input class="workflow-name-input" id="genWorkflowNameInput" type="text" maxlength="80" autocomplete="off" spellcheck="false" placeholder="输入工作流名称">
+      <p class="workflow-name-error" id="genWorkflowNameError" hidden></p>
+      <div class="modal-actions">
+        <button class="ghost-btn" id="genWorkflowNameCancel" type="button">取消</button>
+        <button class="primary-btn" id="genWorkflowNameConfirm" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 工作流提示 -->
+  <div class="overlay overlay-top modal-layer" id="genWorkflowAlertOverlay" role="alertdialog" aria-modal="true" aria-labelledby="genWorkflowAlertTitle">
+    <div class="modal glass">
+      <h3 id="genWorkflowAlertTitle">提示</h3>
+      <p id="genWorkflowAlertText"></p>
+      <div class="modal-actions">
+        <button class="primary-btn" id="genWorkflowAlertOk" type="button">已知晓</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 生图 -->
   <div class="overlay" id="genOverlay" role="dialog" aria-modal="true" aria-label="Krea2 生图">
     <section class="gen-panel glass">
       <header class="gen-bar">
-        <button class="icon-btn" id="genCloseBtn" type="button" title="收起生图（生成会在后台继续）" aria-label="收起生图（生成会在后台继续）">
-          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
-        </button>
-        <div class="gallery-title-wrap">
-          <h2>生图</h2>
-          <p id="genInstanceText">正在检测 ComfyUI…</p>
+        <div class="gen-bar-left">
+          <button class="icon-btn" id="genCloseBtn" type="button" title="收起生图（生成会在后台继续）" aria-label="收起生图（生成会在后台继续）">
+            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          </button>
+          <div class="gallery-title-wrap">
+            <h2>生图</h2>
+            <p id="genInstanceText">正在检测 ComfyUI…</p>
+          </div>
+        </div>
+        <div class="gen-resource-pill" id="genResourcePill" role="status" aria-label="显存、内存和 CPU 占用" title="系统资源占用">
+          <span class="gen-resource-item"><span class="gen-resource-label">显存</span><span class="gen-resource-value" id="genVramUsage">—</span></span>
+          <span class="gen-resource-sep" aria-hidden="true"></span>
+          <span class="gen-resource-item"><span class="gen-resource-label">内存</span><span class="gen-resource-value" id="genRamUsage">—</span></span>
+          <span class="gen-resource-sep" aria-hidden="true"></span>
+          <span class="gen-resource-item"><span class="gen-resource-label">CPU</span><span class="gen-resource-value" id="genCpuUsage">—</span></span>
         </div>
         <div class="gallery-bar-actions">
           <button class="soft-btn" id="genExternalToggleBtn" type="button" title="配置外部 ComfyUI 地址" hidden>外部设置</button>
-          <button class="soft-btn" id="genReconnectBtn" type="button" data-conn-state="off" title="检测并拉起当前选择的 ComfyUI 实例"><span class="gen-conn-light" aria-hidden="true"></span><span>启动 / 连接</span></button>
+          <button class="soft-btn" id="genReconnectBtn" type="button" data-conn-state="off" title="检测并拉起当前选择的 ComfyUI 实例"><span class="gen-conn-light" aria-hidden="true"></span><span id="genReconnectLabel">启动 / 连接</span></button>
         </div>
       </header>
       <div class="gen-config" id="genExternalPanel" hidden>
@@ -358,7 +392,11 @@
             <span class="gen-prompt-head-title">提示词</span>
             <div class="gen-prompt-actions">
               <button class="soft-btn tiny" id="genOptimizeBtn" type="button" title="用 DeepSeek 整理并扩写提示词（不改动 Lora 激活词）">一键优化</button>
+              <button class="soft-btn tiny" id="genGeneratePromptBtn" type="button" title="让 AI 根据关键词生成完整提示词；导入参考图后可根据参考图拆解提示词；不输入关键词时由 AI 自由创作">一键生成</button>
+              <button class="soft-btn tiny" id="genSuggestBtn" type="button" title="输入修改建议，让 AI 在现有提示词的基础上修改">建议</button>
+              <span class="gen-prompt-actions-sep" aria-hidden="true"></span>
               <button class="soft-btn tiny" id="genImportPromptBtn" type="button">导入提示词</button>
+              <button class="soft-btn tiny" id="genPromptUndoBtn" type="button" title="撤回上一步提示词修改" disabled>撤回</button>
             </div>
           </div>
           <div class="gen-ai-row">
@@ -381,7 +419,7 @@
             </div>
             <div class="gen-ai-extra">
               <span class="gen-ai-meta" id="genAiBalance" title="DeepSeek 账户余额">余额 —</span>
-              <span class="gen-ai-meta gen-ai-token" id="genAiTokens" title="本次一键优化的 Token 消耗">本次 — tokens</span>
+              <span class="gen-ai-meta gen-ai-token" id="genAiTokens" title="本次 AI 处理提示词的 Token 消耗">本次 — tokens</span>
             </div>
           </div>
           <div class="gen-prompt-grid">
@@ -398,19 +436,52 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4l9 16H3L12 4z"/><path d="M12 10v4M12 17.2v.1"/></svg>
             <span id="genPromptWarnText"></span>
           </p>
-          <div class="gen-lora-row">
+          <div class="gen-tools-row">
+            <div class="gen-ref-head">
+              <span class="gen-ref-title">参考图</span>
+              <div class="gen-ref-segment" id="genRefSegment" role="radiogroup" aria-label="参考图模式">
+                <button type="button" data-ref-count="0" role="radio" aria-checked="true" title="关闭参考图">关</button>
+                <button type="button" data-ref-count="1" role="radio" aria-checked="false" title="开：导入 1 张参考图">开</button>
+                <button type="button" data-ref-count="2" role="radio" aria-checked="false" title="编辑：工作流含图片输入节点时可用">编辑</button>
+              </div>
+              <span class="gen-ref-hint" id="genRefHint"></span>
+            </div>
+            <input type="file" id="genRefFileInput" accept="image/*" hidden>
             <button class="soft-btn" id="genLoraToggle" type="button" aria-expanded="false">设置lora</button>
+          </div>
+          <div class="gen-ref-slots" id="genRefSlots" hidden>
+            <div class="gen-ref-slot" data-slot="0">
+              <button type="button" class="gen-ref-pick" id="genRefPick0" title="选择参考图 1" aria-label="选择参考图 1">
+                <img id="genRefImg0" alt="参考图 1" hidden draggable="false">
+                <span class="gen-ref-empty" id="genRefEmpty0">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                  <span>图片 1</span>
+                </span>
+              </button>
+              <button type="button" class="gen-ref-remove" id="genRefRemove0" title="移除参考图 1" aria-label="移除参考图 1" hidden>×</button>
+            </div>
+            <div class="gen-ref-slot" data-slot="1" hidden>
+              <button type="button" class="gen-ref-pick" id="genRefPick1" title="选择参考图 2" aria-label="选择参考图 2">
+                <img id="genRefImg1" alt="参考图 2" hidden draggable="false">
+                <span class="gen-ref-empty" id="genRefEmpty1">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                  <span>图片 2</span>
+                </span>
+              </button>
+              <button type="button" class="gen-ref-remove" id="genRefRemove1" title="移除参考图 2" aria-label="移除参考图 2" hidden>×</button>
+            </div>
           </div>
           <div class="gen-lora-panel" id="genLoraPanel" hidden>
             <div class="gen-lora-box">
               <div class="gen-lora-head">
-                <span class="gen-lora-index" id="genLoraIndex">第1条</span>
-                <button class="gen-lora-add" id="genLoraAddBtn" type="button" title="在当前条后添加 LoRA" aria-label="在当前条后添加 LoRA">+</button>
-              </div>
-              <div class="gen-lora-nav">
-                <button class="gen-lora-nav-btn" id="genLoraPrevBtn" type="button" title="上一条" aria-label="上一条">‹</button>
-                <span class="gen-lora-count" id="genLoraCount">1 / 1</span>
-                <button class="gen-lora-nav-btn" id="genLoraNextBtn" type="button" title="下一条" aria-label="下一条">›</button>
+                <div class="gen-lora-nav">
+                  <button class="gen-lora-nav-btn" id="genLoraPrevBtn" type="button" title="上一条" aria-label="上一条">‹</button>
+                  <span class="gen-lora-count" id="genLoraCount">1 / 1</span>
+                  <button class="gen-lora-nav-btn" id="genLoraNextBtn" type="button" title="下一条" aria-label="下一条">›</button>
+                </div>
+                <button class="gen-lora-add" id="genLoraAddBtn" type="button" title="在当前条后添加 LoRA" aria-label="在当前条后添加 LoRA">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                </button>
               </div>
               <button class="gen-lora-picker" id="genLoraPickerBtn" type="button" title="选择 LoRA">选择 LoRA</button>
               <div class="gen-lora-strength-row">
@@ -479,6 +550,58 @@
           </div>
         </div>
       </div>
+    </section>
+  </div>
+
+  <!-- 提示词修改建议 -->
+  <div class="overlay overlay-top" id="genSuggestOverlay" role="dialog" aria-modal="true" aria-labelledby="genSuggestTitle">
+    <section class="gen-suggest-panel glass">
+      <header class="gen-suggest-head">
+        <div>
+          <h2 id="genSuggestTitle">修改建议</h2>
+          <p>写下希望怎样修改当前提示词，AI 会只调整建议涉及的部分。</p>
+        </div>
+        <button class="icon-btn" id="genSuggestCloseBtn" type="button" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </header>
+      <textarea id="genSuggestInput" class="gen-suggest-input" placeholder="例如：把背景改成黄昏的海边，人物动作和服装保持不变…" spellcheck="false"></textarea>
+      <p class="gen-suggest-status" id="genSuggestStatus" role="status"></p>
+      <footer class="gen-suggest-foot">
+        <button class="ghost-btn" id="genSuggestCancelBtn" type="button">取消</button>
+        <button class="primary-btn" id="genSuggestConfirmBtn" type="button">确认修改</button>
+      </footer>
+    </section>
+  </div>
+
+  <!-- 从参考图文件夹选择图片 -->
+  <div class="overlay overlay-top" id="genRefPickerOverlay" role="dialog" aria-modal="true" aria-labelledby="genRefPickerTitle">
+    <section class="gallery-panel glass picker-panel gen-ref-picker-panel" id="genRefPickerPanel">
+      <header class="gallery-bar">
+        <button class="icon-btn" id="genRefPickerCloseBtn" type="button" title="取消" aria-label="取消">
+          <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+        </button>
+        <div class="gallery-title-wrap">
+          <h2 id="genRefPickerTitle">选择参考图</h2>
+          <p id="genRefPickerHint">优先从参考图文件夹中挑选；要使用其他位置的图片，请点击“其他文件夹”</p>
+        </div>
+        <div class="gallery-bar-actions">
+          <span class="count-pill" id="genRefPickerCount">0 张图片</span>
+          <button class="soft-btn" id="genRefPickerFolderBtn" type="button" title="打开参考图文件夹">打开文件夹</button>
+          <button class="soft-btn picker-other-btn" id="genRefPickerOtherBtn" type="button" title="从其他文件夹选择图片">
+            <svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
+            其他文件夹
+          </button>
+        </div>
+      </header>
+      <div class="gallery-grid" id="genRefPickerGrid"></div>
+      <footer class="gallery-delete-bar" id="genRefPickerFoot">
+        <span class="gallery-selected-count" id="genRefPickerSelectedCount">已选择 0 张</span>
+        <div class="gallery-delete-actions">
+          <button class="ghost-btn" id="genRefPickerCancelBtn" type="button">取消</button>
+          <button class="primary-btn" id="genRefPickerConfirmBtn" type="button" disabled>使用所选</button>
+        </div>
+      </footer>
     </section>
   </div>
 
@@ -570,8 +693,8 @@
                 <svg viewBox="0 0 24 24"><path d="M12 3l1.8 4.9L18.7 9.7l-4.9 1.8L12 16.4l-1.8-4.9L5.3 9.7l4.9-1.8L12 3z"/></svg>
               </span>
               <div>
-                <strong>当前只制作了Krea2的联动模块</strong>
-                <p>当前只制作 Krea2 单一工作流，其余内容请等待后续更新。K-图鉴负责图片收藏，并通过联动模块调用 ComfyUI 进行文生图。</p>
+                <strong>已内置 Krea2 与 Qwen 工作流</strong>
+                <p>当前内置 Krea2 动漫生图、Qwen文生图、Qwen图像编辑三个工作流，也支持在 workflows 文件夹中新建或导入自定义工作流。K-图鉴负责图片收藏与管理，并通过工作流调用 ComfyUI 进行生图。</p>
               </div>
             </div>
             <div class="settings-notice-item">

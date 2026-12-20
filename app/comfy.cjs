@@ -33,6 +33,13 @@ const GENERATE_TIMEOUT_MS = 15 * 60 * 1000;
 const RESULT_PREFIX = 'gen_';
 const MAX_WORKFLOW_FILES = 60;
 const MAX_WORKFLOW_READS = 40;
+const WORKFLOWS_DIR = 'workflows';
+const WORKFLOW_FILES_DIR = 'workflow';
+const WORKFLOW_MODEL_DIRS = ['diffusion_models', 'text_encoders', 'vae', 'loras'];
+const WORKFLOW_NAME_MAX = 80;
+const NODE_TYPES_FILE = 'comfy-node-types.json';
+const FRONTEND_ONLY_NODES = new Set(['Reroute', 'PrimitiveNode', 'Note', 'MarkdownNote']);
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -126,10 +133,10 @@ function upstreamTextNode(graph, sampler, inputKey) {
     seen.add(id);
     const node = graph[id];
     if (!node || typeof node !== 'object') continue;
+    const inputs = node.inputs && typeof node.inputs === 'object' ? node.inputs : null;
     if (
-      String(node.class_type || '') === 'CLIPTextEncode' &&
-      node.inputs &&
-      typeof node.inputs.text === 'string'
+      inputs &&
+      (typeof inputs.text === 'string' || typeof inputs.prompt === 'string')
     ) {
       return node;
     }
@@ -149,6 +156,7 @@ function analyzeGraph(graph) {
     hasNegative: false,
     hasSeed: false,
     hasResolution: false,
+    imageInputCount: 0,
   };
   if (!graph || typeof graph !== 'object' || Array.isArray(graph)) return result;
   for (const node of Object.values(graph)) {
@@ -166,6 +174,7 @@ function analyzeGraph(graph) {
         result.hasSeed = true;
       }
     }
+    if (type === 'LoadImage') result.imageInputCount += 1;
     if (
       (/^Empty.*Latent/i.test(type) &&
         Object.prototype.hasOwnProperty.call(inputs, 'width') &&
@@ -182,6 +191,231 @@ function looksLikeApiGraph(graph) {
   if (!graph || typeof graph !== 'object' || Array.isArray(graph)) return false;
   const values = Object.values(graph);
   return values.length > 0 && values.some((node) => node && typeof node.class_type === 'string');
+}
+
+function isUiGraph(data) {
+  return !!(
+    data &&
+    typeof data === 'object' &&
+    !Array.isArray(data) &&
+    Array.isArray(data.nodes)
+  );
+}
+
+function workflowDataFormat(data) {
+  if (looksLikeApiGraph(data)) return 'api';
+  if (isUiGraph(data)) return 'ui';
+  return '';
+}
+
+function collectWorkflowNodeTypes(data, includeDefinitions = true) {
+  const types = [];
+  const subgraphIds = new Set();
+  if (isUiGraph(data) && data.definitions && Array.isArray(data.definitions.subgraphs)) {
+    for (const subgraph of data.definitions.subgraphs) {
+      if (subgraph && typeof subgraph === 'object' && subgraph.id) {
+        subgraphIds.add(String(subgraph.id));
+      }
+    }
+  }
+  const addNodes = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const node of list) {
+      if (!node || typeof node !== 'object' || typeof node.type !== 'string') continue;
+      const type = node.type.trim();
+      if (!type || subgraphIds.has(type)) continue;
+      types.push(type);
+    }
+  };
+  if (looksLikeApiGraph(data)) {
+    for (const node of Object.values(data)) {
+      if (node && typeof node === 'object' && typeof node.class_type === 'string' && node.class_type.trim()) {
+        types.push(node.class_type.trim());
+      }
+    }
+  } else if (isUiGraph(data)) {
+    addNodes(data.nodes);
+    if (includeDefinitions && data.definitions && Array.isArray(data.definitions.subgraphs)) {
+      for (const subgraph of data.definitions.subgraphs) {
+        if (subgraph && typeof subgraph === 'object') addNodes(subgraph.nodes);
+      }
+    }
+  }
+  return [...new Set(types)];
+}
+
+function analyzeWorkflowFlags(data) {
+  if (looksLikeApiGraph(data)) return analyzeGraph(data);
+  const result = {
+    hasSampler: false,
+    hasPositive: false,
+    hasNegative: false,
+    hasSeed: false,
+    hasResolution: false,
+    imageInputCount: 0,
+  };
+  if (!isUiGraph(data)) return result;
+  const types = collectWorkflowNodeTypes(data, true);
+  result.hasSampler = types.some((type) => SAMPLER_TYPES.has(type));
+  result.hasPositive = types.some(
+    (type) => type === 'CLIPTextEncode' || /^TextEncodeQwenImage/i.test(type)
+  );
+  result.hasNegative = result.hasPositive;
+  result.hasSeed = result.hasSampler;
+  result.hasResolution = types.some(
+    (type) => /^Empty.*Latent/i.test(type) || /ResolutionSelector$/.test(type)
+  );
+  let imageInputCount = 0;
+  const countImages = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const node of list) {
+      if (node && typeof node === 'object' && String(node.type || '').trim() === 'LoadImage') {
+        imageInputCount += 1;
+      }
+    }
+  };
+  countImages(data.nodes);
+  if (Array.isArray(data.definitions && data.definitions.subgraphs)) {
+    for (const subgraph of data.definitions.subgraphs) {
+      if (subgraph && typeof subgraph === 'object') countImages(subgraph.nodes);
+    }
+  }
+  result.imageInputCount = imageInputCount;
+  return result;
+}
+
+function extractWorkflowModelContext(data) {
+  const context = {
+    diffusionModels: [],
+    textEncoders: [],
+    vaes: [],
+    loras: [],
+  };
+  const push = (list, value) => {
+    if (typeof value !== 'string') return;
+    const text = value.trim();
+    if (!text || list.includes(text)) return;
+    list.push(text);
+  };
+  const pushLora = (name, model, clip) => {
+    if (typeof name !== 'string' || !name.trim()) return;
+    const lora = name.trim();
+    const m = Number.isFinite(Number(model)) ? Number(model) : 1;
+    const c = Number.isFinite(Number(clip)) ? Number(clip) : 1;
+    const existing = context.loras.find((item) => item.lora === lora);
+    if (existing) {
+      existing.model = m;
+      existing.clip = c;
+    } else {
+      context.loras.push({ lora, model: m, clip: c });
+    }
+  };
+  const handleApiNode = (node) => {
+    const type = String(node.class_type || '');
+    const inputs = node.inputs && typeof node.inputs === 'object' ? node.inputs : {};
+    if (type === 'UNETLoader' || inputs.unet_name) push(context.diffusionModels, inputs.unet_name);
+    if (type === 'CheckpointLoaderSimple' || type === 'CheckpointLoader' || inputs.ckpt_name) {
+      push(context.diffusionModels, inputs.ckpt_name);
+    }
+    if (inputs.clip_name) push(context.textEncoders, inputs.clip_name);
+    if (inputs.clip_name1) push(context.textEncoders, inputs.clip_name1);
+    if (inputs.clip_name2) push(context.textEncoders, inputs.clip_name2);
+    if (inputs.clip_name3) push(context.textEncoders, inputs.clip_name3);
+    if (type === 'VAELoader' || inputs.vae_name) push(context.vaes, inputs.vae_name);
+    if (inputs.lora_name) {
+      pushLora(inputs.lora_name, inputs.strength_model, inputs.strength_clip);
+    }
+  };
+  const handleUiNode = (node) => {
+    const type = String(node.type || '');
+    const widgets = node.widgets_values;
+    const obj = widgets && !Array.isArray(widgets) && typeof widgets === 'object' ? widgets : {};
+    const pick = (index, key) => {
+      if (obj[key] !== undefined) return obj[key];
+      return Array.isArray(widgets) ? widgets[index] : undefined;
+    };
+    if (type === 'UNETLoader') push(context.diffusionModels, pick(0, 'unet_name'));
+    if (type === 'CheckpointLoaderSimple' || type === 'CheckpointLoader') {
+      push(context.diffusionModels, pick(0, 'ckpt_name'));
+    }
+    if (type === 'CLIPLoader' || type === 'CLIPLoaderGGUF') {
+      push(context.textEncoders, pick(0, 'clip_name'));
+    }
+    if (type === 'DualCLIPLoader') {
+      push(context.textEncoders, pick(0, 'clip_name1'));
+      push(context.textEncoders, pick(1, 'clip_name2'));
+    }
+    if (type === 'TripleCLIPLoader') {
+      push(context.textEncoders, pick(0, 'clip_name1'));
+      push(context.textEncoders, pick(1, 'clip_name2'));
+      push(context.textEncoders, pick(2, 'clip_name3'));
+    }
+    if (type === 'VAELoader') push(context.vaes, pick(0, 'vae_name'));
+    if (type === 'LoraLoader') {
+      pushLora(pick(0, 'lora_name'), pick(1, 'strength_model'), pick(2, 'strength_clip'));
+    }
+    if (type === 'LoraLoaderModelOnly') {
+      const clip = pick(2, 'strength_clip');
+      pushLora(pick(0, 'lora_name'), pick(1, 'strength_model'), clip === undefined ? 1 : clip);
+    }
+  };
+  if (looksLikeApiGraph(data)) {
+    for (const node of Object.values(data)) {
+      if (node && typeof node === 'object' && typeof node.class_type === 'string') handleApiNode(node);
+    }
+  } else if (isUiGraph(data)) {
+    const visitedSubgraphs = new Set();
+    const walkNodes = (nodes) => {
+      if (!Array.isArray(nodes)) return;
+      for (const node of nodes) {
+        if (node && typeof node === 'object' && typeof node.type === 'string') handleUiNode(node);
+      }
+    };
+    walkNodes(data.nodes);
+    const walkSubgraphs = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const subgraph of list) {
+        if (!subgraph || typeof subgraph !== 'object') continue;
+        const id = String(subgraph.id || '');
+        if (id && visitedSubgraphs.has(id)) continue;
+        if (id) visitedSubgraphs.add(id);
+        walkNodes(subgraph.nodes);
+        walkSubgraphs(subgraph.definitions && subgraph.definitions.subgraphs);
+      }
+    };
+    walkSubgraphs(data.definitions && data.definitions.subgraphs);
+  }
+  return context;
+}
+
+function validateWorkflowName(value) {
+  if (typeof value !== 'string') throw new Error('请输入工作流名称');
+  const name = value.trim();
+  if (!name) throw new Error('请输入工作流名称');
+  if (name.length > WORKFLOW_NAME_MAX) {
+    throw new Error(`工作流名称不能超过 ${WORKFLOW_NAME_MAX} 个字符`);
+  }
+  if (
+    name === '.' ||
+    name === '..' ||
+    /[<>:"/\\|?*\u0000-\u001f]/.test(name) ||
+    /[. ]$/.test(name) ||
+    WINDOWS_RESERVED_NAMES.test(name)
+  ) {
+    throw new Error('工作流名称包含不允许的字符');
+  }
+  return name;
+}
+
+function safeWorkflowFileName(value, fallbackName) {
+  let name = path.basename(String(value || '').trim());
+  name = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim();
+  if (!name || name === '.' || name === '..') name = fallbackName || 'workflow';
+  if (!/\.json$/i.test(name)) name += '.json';
+  if (name.length > 180) {
+    name = name.slice(0, 175).replace(/\.json$/i, '') + '.json';
+  }
+  return name;
 }
 
 /**
@@ -201,14 +435,25 @@ function injectPromptInputs(graph, options) {
     if (!positive) {
       const target = upstreamTextNode(graph, node, 'positive');
       if (target) {
-        target.inputs.text = prompt;
+        if (typeof target.inputs.text === 'string') {
+          target.inputs.text = prompt;
+        } else if (typeof target.inputs.prompt === 'string') {
+          target.inputs.prompt = prompt;
+        }
         positive = true;
       }
     }
     if (!negative) {
       const target = upstreamTextNode(graph, node, 'negative');
       if (target) {
-        target.inputs.text = negativePrompt;
+        if (typeof target.inputs.text === 'string') {
+          target.inputs.text = negativePrompt;
+        } else if (
+          typeof target.inputs.prompt === 'string' &&
+          Object.prototype.hasOwnProperty.call(target.inputs, 'negative_prompt')
+        ) {
+          target.inputs.negative_prompt = negativePrompt;
+        }
         negative = true;
       }
     }
@@ -245,7 +490,7 @@ function applyResolution(graph, ratio, size) {
       if (Object.prototype.hasOwnProperty.call(inputs, 'megapixels')) {
         inputs.megapixels = Number(((w * h) / (1024 * 1024)).toFixed(4));
       }
-      if (Object.prototype.hasOwnProperty.call(inputs, 'multiple')) {
+      if (Object.prototype.hasOwnProperty.call(inputs, 'multiple') && !(Number(inputs.multiple) > 0)) {
         inputs.multiple = 8;
       }
       count += 1;
@@ -779,14 +1024,17 @@ class ComfyService {
     this.results = new Map();
     this.workflowGraphs = null;
     this.workflowBase = '';
+    this.builtinWorkflows = new Map();
+    this.nodeTypes = null;
+    this._activeModelPathsText = '';
     this.objectInfo = null;
     this.objectInfoBase = '';
     this.active = null;
     this._preparePromise = null;
     this._builtinChild = null;
-    this._builtinGraph = null;
     this.prefs = this._loadPrefs();
     this.builtinWorkflowPath = path.join(resourcesDir, 'comfy', BUILTIN_WORKFLOW_API);
+    this.nodeTypesPath = path.join(resourcesDir, 'comfy', NODE_TYPES_FILE);
     this.externalBaseURL = this.edition === 'builtin' ? '' : this._readExternalBaseURL();
   }
 
@@ -819,6 +1067,7 @@ class ComfyService {
   }
 
   async init() {
+    this._migrateLegacyLayout();
     await fs.promises.mkdir(this.resultDir, { recursive: true }).catch(() => {});
     await this.loadStoredResults();
   }
@@ -919,19 +1168,160 @@ class ComfyService {
     return !!this.resolveBundledLaunch();
   }
 
+  _workflowsRoot() {
+    return path.join(this.modelRoot, WORKFLOWS_DIR);
+  }
+
+  _listWorkflowFolderNames() {
+    let entries;
+    try {
+      entries = fs.readdirSync(this._workflowsRoot(), { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    return entries
+      .filter((entry) => entry && entry.isDirectory() && !entry.name.startsWith('.'))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b, 'zh-CN', { sensitivity: 'base' }));
+  }
+
+  _moveDirContents(src, dest) {
+    try {
+      fs.mkdirSync(dest, { recursive: true });
+    } catch {
+      return;
+    }
+    let entries;
+    try {
+      entries = fs.readdirSync(src, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const from = path.join(src, entry.name);
+      const to = path.join(dest, entry.name);
+      if (fs.existsSync(to)) continue;
+      try {
+        fs.renameSync(from, to);
+      } catch {
+        try {
+          fs.cpSync(from, to, { recursive: true });
+          fs.rmSync(from, { recursive: true, force: true });
+        } catch {
+          /* 迁移失败时保留原文件，不阻断启动 */
+        }
+      }
+    }
+  }
+
+  _ensureWorkflowFolders(folderName) {
+    const name = validateWorkflowName(folderName);
+    const folder = path.join(this._workflowsRoot(), name);
+    for (const sub of [WORKFLOW_FILES_DIR, ...WORKFLOW_MODEL_DIRS]) {
+      fs.mkdirSync(path.join(folder, sub), { recursive: true });
+    }
+    return folder;
+  }
+
+  _ensureDefaultWorkflowFolder() {
+    if (this._listWorkflowFolderNames().length) return;
+    const folder = path.join(this._workflowsRoot(), 'Krea2');
+    try {
+      for (const sub of [WORKFLOW_FILES_DIR, ...WORKFLOW_MODEL_DIRS]) {
+        fs.mkdirSync(path.join(folder, sub), { recursive: true });
+      }
+      const filesDir = path.join(folder, WORKFLOW_FILES_DIR);
+      const existing = fs.readdirSync(filesDir).filter((name) => /\.json$/i.test(name));
+      if (!existing.length) {
+        const data = readJsonSafe(this.builtinWorkflowPath, null);
+        if (workflowDataFormat(data)) {
+          fs.writeFileSync(
+            path.join(filesDir, 'Krea2动漫生图.json'),
+            JSON.stringify(data, null, 2),
+            'utf8'
+          );
+        }
+      }
+    } catch {
+      /* 无法创建默认工作流时，由列表状态提示用户 */
+    }
+  }
+
+  _migrateLegacyLayout() {
+    try {
+      const legacyDirs = WORKFLOW_MODEL_DIRS.filter((name) => {
+        const dir = path.join(this.modelRoot, name);
+        try {
+          return fs.statSync(dir).isDirectory();
+        } catch {
+          return false;
+        }
+      });
+      if (!legacyDirs.length) return;
+      const folder = path.join(this._workflowsRoot(), 'Krea2');
+      for (const sub of [WORKFLOW_FILES_DIR, ...WORKFLOW_MODEL_DIRS]) {
+        fs.mkdirSync(path.join(folder, sub), { recursive: true });
+      }
+      for (const name of legacyDirs) {
+        const from = path.join(this.modelRoot, name);
+        const to = path.join(folder, name);
+        this._moveDirContents(from, to);
+        try {
+          if (!fs.readdirSync(from).length) fs.rmdirSync(from);
+        } catch {
+          /* ignore */
+        }
+      }
+      this._ensureDefaultWorkflowFolder();
+    } catch {
+      /* 自动迁移失败不阻断启动，保留原目录让用户手动处理 */
+    }
+  }
+
+  _buildExtraModelPathsText() {
+    const sections = [];
+    const names = this._listWorkflowFolderNames();
+    if (!names.length) {
+      // 兼容尚未迁移的旧目录结构
+      const legacyBase = this.modelRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+      const hasLegacy = WORKFLOW_MODEL_DIRS.some((name) =>
+        fs.existsSync(path.join(this.modelRoot, name))
+      );
+      if (hasLegacy) {
+        sections.push(
+          [
+            'krea2_app:',
+            `    base_path: ${legacyBase}`,
+            '    diffusion_models: diffusion_models/',
+            '    text_encoders: text_encoders/',
+            '    vae: vae/',
+            '    loras: loras/',
+          ].join('\n')
+        );
+      }
+    } else {
+      names.forEach((name, index) => {
+        const base = path.join(this._workflowsRoot(), name).replace(/\\/g, '/').replace(/\/+$/, '');
+        sections.push(
+          [
+            `workflow_${index}:`,
+            `    base_path: ${base}`,
+            '    diffusion_models: diffusion_models/',
+            '    text_encoders: text_encoders/',
+            '    vae: vae/',
+            '    loras: loras/',
+          ].join('\n')
+        );
+      });
+    }
+    return (sections.length ? sections.join('\n') : '# no model folders') + '\n';
+  }
+
   writeExtraModelPaths() {
-    const base = this.modelRoot.replace(/\\/g, '/').replace(/\/+$/, '');
-    const text = [
-      'krea2_app:',
-      `    base_path: ${base}`,
-      '    diffusion_models: diffusion_models/',
-      '    text_encoders: text_encoders/',
-      '    vae: vae/',
-      '    loras: loras/',
-      '',
-    ].join('\n');
+    const text = this._buildExtraModelPathsText();
     fs.mkdirSync(path.dirname(this.extraModelPathsFile), { recursive: true });
     fs.writeFileSync(this.extraModelPathsFile, text, 'utf8');
+    return text;
   }
 
   async probe(baseURL, timeoutMs = 1500) {
@@ -1008,8 +1398,21 @@ class ComfyService {
       if (!this.isBundledReady()) {
         throw new Error('内置 ComfyUI 运行文件缺失，请重新下载完整软件压缩包');
       }
-      const existing = await this.probe(this.builtinBaseURL(), 1200);
+      const desiredPaths = this._buildExtraModelPathsText();
+      let existing = await this.probe(this.builtinBaseURL(), 1200);
+      if (
+        existing.healthy &&
+        this._builtinChild &&
+        this._activeModelPathsText &&
+        desiredPaths !== this._activeModelPathsText
+      ) {
+        this.shutdownLaunched();
+        await sleep(600);
+        existing = { healthy: false };
+      }
       if (existing.healthy) {
+        this.writeExtraModelPaths();
+        this._activeModelPathsText = desiredPaths;
         return { mode: 'builtin', baseURL: this.builtinBaseURL(), version: existing.version || '' };
       }
       const launched = await this.launchBuiltin();
@@ -1040,7 +1443,7 @@ class ComfyService {
     await fs.promises.mkdir(this.comfyInputDir, { recursive: true }).catch(() => {});
     await fs.promises.mkdir(this.comfyTempDir, { recursive: true }).catch(() => {});
     await fs.promises.mkdir(this.comfyUserDir, { recursive: true }).catch(() => {});
-    this.writeExtraModelPaths();
+    this._activeModelPathsText = this.writeExtraModelPaths();
     const args = [
       '-s',
       launch.main,
@@ -1150,6 +1553,109 @@ class ComfyService {
     return 1;
   }
 
+  _listeningPid(baseURL) {
+    let port = 0;
+    try {
+      const url = new URL(baseURL);
+      port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+    } catch {
+      return 0;
+    }
+    if (!Number.isInteger(port) || port <= 0) return 0;
+    try {
+      const script =
+        `$c = Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction SilentlyContinue | Select-Object -First 1; ` +
+        'if ($c) { [Console]::Out.Write([string]$c.OwningProcess) }';
+      const res = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+      );
+      const pid = Number.parseInt(String(res.stdout || '').trim(), 10);
+      return Number.isInteger(pid) && pid > 0 ? pid : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  _processCommandLine(pid) {
+    if (!pid) return '';
+    try {
+      const script =
+        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" -ErrorAction SilentlyContinue; ` +
+        'if ($p) { [Console]::Out.Write([string]$p.CommandLine) }';
+      const res = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+      );
+      return String(res.stdout || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  async _waitClosed(baseURL, timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const health = await this.probe(baseURL, 600);
+      if (!health.healthy) return true;
+      await sleep(300);
+    }
+    return false;
+  }
+
+  async stop() {
+    const mode = this.mode();
+    if (mode === 'builtin') {
+      const baseURL = this.builtinBaseURL();
+      let stopped = this.shutdownLaunched();
+      if (!stopped) {
+        const pid = this._listeningPid(baseURL);
+        if (pid) {
+          const cmd = this._processCommandLine(pid);
+          if (cmd && /comfyui/i.test(cmd)) {
+            this._killPid(pid);
+            stopped = 1;
+          }
+        }
+      }
+      if (!stopped) {
+        const health = await this.probe(baseURL, 800);
+        if (health.healthy) {
+          throw new Error('正在运行的内置 ComfyUI 不是由本软件启动的，无法安全关闭');
+        }
+        return { stopped: false, mode, baseURL };
+      }
+      const closed = await this._waitClosed(baseURL, 6000);
+      if (!closed) throw new Error('已发送关闭指令，但内置 ComfyUI 仍未退出，请稍后重试');
+      return { stopped: true, mode, baseURL };
+    }
+    const baseURL = this.externalBaseURL;
+    let url;
+    try {
+      url = new URL(baseURL);
+    } catch {
+      throw new Error('外部 ComfyUI 地址无效');
+    }
+    const host = String(url.hostname || '').toLowerCase();
+    if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) {
+      throw new Error('外部 ComfyUI 不在本机，无法自动关闭，请手动关闭外部 ComfyUI');
+    }
+    const pid = this._listeningPid(baseURL);
+    if (!pid) {
+      return { stopped: false, mode, baseURL };
+    }
+    const cmd = this._processCommandLine(pid);
+    if (!cmd || !/comfy/i.test(cmd)) {
+      throw new Error('端口上的进程不是可识别的 ComfyUI，无法安全关闭');
+    }
+    this._killPid(pid);
+    const closed = await this._waitClosed(baseURL, 6000);
+    if (!closed) throw new Error('已向外部 ComfyUI 发送关闭指令，但端口仍未释放');
+    return { stopped: true, mode, baseURL };
+  }
+
   _readLogTail(file, maxChars = 1200) {
     try {
       const text = fs.readFileSync(file, 'utf8');
@@ -1176,25 +1682,178 @@ class ComfyService {
   }
 
   loadBuiltinGraph() {
-    if (this._builtinGraph) return this._builtinGraph;
     const data = readJsonSafe(this.builtinWorkflowPath, null);
-    if (!looksLikeApiGraph(data)) {
+    if (!workflowDataFormat(data)) {
       throw new Error('软件内置工作流文件缺失或损坏');
     }
-    this._builtinGraph = data;
     return data;
   }
 
-  builtinWorkflowEntry() {
-    const graph = this.loadBuiltinGraph();
-    return {
-      id: 'builtin',
-      name: BUILTIN_WORKFLOW_LABEL,
-      source: 'builtin',
-      builtin: true,
-      graph,
-      ...analyzeGraph(graph),
-    };
+  _scanBuiltinWorkflowEntries() {
+    const map = new Map();
+    for (const name of this._listWorkflowFolderNames()) {
+      const folder = path.join(this._workflowsRoot(), name);
+      const filesDir = path.join(folder, WORKFLOW_FILES_DIR);
+      let files = [];
+      try {
+        files = fs
+          .readdirSync(filesDir, { withFileTypes: true })
+          .filter((entry) => entry && entry.isFile() && /\.json$/i.test(entry.name))
+          .map((entry) => entry.name)
+          .sort((a, b) => a.localeCompare(b, 'zh-CN', { sensitivity: 'base' }));
+      } catch {
+        files = [];
+      }
+      const entry = {
+        id: `builtin:${name}`,
+        name,
+        source: 'builtin',
+        builtin: true,
+        folder,
+        fileName: '',
+        raw: null,
+        format: '',
+        error: '',
+        graph: null,
+        hasSampler: false,
+        hasPositive: false,
+        hasNegative: false,
+        hasSeed: false,
+        hasResolution: false,
+      };
+      if (!files.length) {
+        entry.error = '工作流文件夹下没有工作流文件，请放入一个 .json 工作流文件';
+        map.set(entry.id, entry);
+        continue;
+      }
+      if (files.length > 1) {
+        entry.error = '工作流文件夹下有多个工作流文件，请只保留一个';
+        map.set(entry.id, entry);
+        continue;
+      }
+      entry.fileName = files[0];
+      const raw = readJsonSafe(path.join(filesDir, files[0]), null);
+      if (raw === null) {
+        entry.error = '工作流文件不是有效的 JSON';
+        map.set(entry.id, entry);
+        continue;
+      }
+      const format = workflowDataFormat(raw);
+      if (!format) {
+        entry.error = '工作流文件不是有效的 ComfyUI 工作流';
+        map.set(entry.id, entry);
+        continue;
+      }
+      entry.raw = raw;
+      entry.format = format;
+      Object.assign(entry, analyzeWorkflowFlags(raw));
+      map.set(entry.id, entry);
+    }
+    return map;
+  }
+
+  _builtinWorkflowEntry(workflowId) {
+    if (!this.builtinWorkflows || !this.builtinWorkflows.size) {
+      this.builtinWorkflows = this._scanBuiltinWorkflowEntries();
+    }
+    let id = String(workflowId || '');
+    if (!id || id === 'builtin') {
+      id = this.builtinWorkflows.has('builtin:Krea2')
+        ? 'builtin:Krea2'
+        : this.builtinWorkflows.keys().next().value || '';
+    }
+    const entry = this.builtinWorkflows.get(id);
+    if (!entry) throw new Error('选择的工作流已不存在，请刷新工作流列表后重试');
+    if (entry.error) throw new Error(entry.error);
+    return entry;
+  }
+
+  _readNodeTypes() {
+    if (this.nodeTypes) return this.nodeTypes;
+    const raw = readJsonSafe(this.nodeTypesPath, null);
+    const list = Array.isArray(raw)
+      ? raw
+      : raw && Array.isArray(raw.nodeTypes)
+        ? raw.nodeTypes
+        : null;
+    if (!list) throw new Error('软件的 ComfyUI 节点清单文件缺失，无法校验工作流');
+    this.nodeTypes = new Set(
+      list.map((value) => String(value || '').trim()).filter(Boolean)
+    );
+    return this.nodeTypes;
+  }
+
+  async checkWorkflow(payload) {
+    const input = payload && typeof payload === 'object' ? payload : {};
+    const content = typeof input.content === 'string' ? input.content : '';
+    let data;
+    try {
+      data = JSON.parse(content);
+    } catch {
+      return { valid: false, error: '工作流文件不是有效的 JSON' };
+    }
+    const format = workflowDataFormat(data);
+    if (!format) return { valid: false, error: '工作流文件不是有效的 ComfyUI 工作流' };
+    let allowed;
+    try {
+      allowed = this._readNodeTypes();
+    } catch (err) {
+      return { valid: false, error: (err && err.message) || '无法读取节点清单' };
+    }
+    const unknown = [
+      ...new Set(
+        collectWorkflowNodeTypes(data).filter(
+          (type) => !FRONTEND_ONLY_NODES.has(type) && !allowed.has(type)
+        )
+      ),
+    ];
+    if (unknown.length) {
+      return {
+        valid: false,
+        error: '工作流含有本软件未包含节点，请使用comfyui桌面端。',
+        unknownNodes: unknown,
+      };
+    }
+    return { valid: true, format };
+  }
+
+  async createWorkflow(payload) {
+    const input = payload && typeof payload === 'object' ? payload : {};
+    const name = validateWorkflowName(input.name);
+    const folder = path.join(this._workflowsRoot(), name);
+    if (fs.existsSync(folder)) throw new Error('已存在同名的工作流文件夹，请换一个名称');
+    this._ensureWorkflowFolders(name);
+    this.builtinWorkflows = this._scanBuiltinWorkflowEntries();
+    return { id: `builtin:${name}`, name };
+  }
+
+  async importWorkflow(payload) {
+    const input = payload && typeof payload === 'object' ? payload : {};
+    const name = validateWorkflowName(input.name);
+    const content = typeof input.content === 'string' ? input.content : '';
+    const checked = await this.checkWorkflow({ content });
+    if (!checked.valid) {
+      const err = new Error(checked.error || '工作流校验失败');
+      if (Array.isArray(checked.unknownNodes)) err.unknownNodes = checked.unknownNodes;
+      throw err;
+    }
+    let data;
+    try {
+      data = JSON.parse(content);
+    } catch {
+      throw new Error('工作流文件不是有效的 JSON');
+    }
+    const folder = path.join(this._workflowsRoot(), name);
+    if (fs.existsSync(folder)) throw new Error('已存在同名的工作流文件夹，请换一个名称');
+    const fileName = safeWorkflowFileName(input.fileName, name);
+    this._ensureWorkflowFolders(name);
+    fs.writeFileSync(
+      path.join(folder, WORKFLOW_FILES_DIR, fileName),
+      JSON.stringify(data, null, 2),
+      'utf8'
+    );
+    this.builtinWorkflows = this._scanBuiltinWorkflowEntries();
+    return { id: `builtin:${name}`, name, fileName };
   }
 
   async getObjectInfo(baseURL) {
@@ -1227,6 +1886,10 @@ class ComfyService {
       hasNegative: !!entry.hasNegative,
       hasSeed: !!entry.hasSeed,
       hasResolution: !!entry.hasResolution,
+      imageInputCount: Number(entry.imageInputCount) || 0,
+      hasImage: (Number(entry.imageInputCount) || 0) > 0,
+      modelContext: extractWorkflowModelContext(entry.raw),
+      error: entry.error || '',
     };
   }
 
@@ -1237,13 +1900,22 @@ class ComfyService {
       defaultSize: DEFAULT_SIZE_KEY,
     };
     if (this.mode() === 'builtin') {
-      const entry = this.builtinWorkflowEntry();
+      this._ensureDefaultWorkflowFolder();
+      this.builtinWorkflows = this._scanBuiltinWorkflowEntries();
+      const list = [...this.builtinWorkflows.values()].map((entry) =>
+        this._workflowPublic(entry)
+      );
+      let defaultId = 'builtin:Krea2';
+      if (!this.builtinWorkflows.has(defaultId)) {
+        defaultId =
+          (list.find((entry) => !entry.error) || {}).id || (list[0] && list[0].id) || '';
+      }
       return {
         edition: this.edition,
         mode: 'builtin',
         instance: null,
-        workflows: [this._workflowPublic(entry)],
-        defaultId: 'builtin',
+        workflows: list,
+        defaultId,
         ...defaults,
       };
     }
@@ -1321,7 +1993,23 @@ class ComfyService {
   }
 
   async resolveWorkflowGraph(workflowId, baseURL, mode) {
-    if (mode === 'builtin') return this.builtinWorkflowEntry();
+    if (mode === 'builtin') {
+      this._ensureDefaultWorkflowFolder();
+      this.builtinWorkflows = this._scanBuiltinWorkflowEntries();
+      const entry = this._builtinWorkflowEntry(workflowId);
+      let graph;
+      if (entry.format === 'api') {
+        graph = JSON.parse(JSON.stringify(entry.raw));
+      } else {
+        const info = await this.getObjectInfo(baseURL);
+        graph = uiGraphToApi(JSON.parse(JSON.stringify(entry.raw)), info);
+        if (!looksLikeApiGraph(graph)) {
+          throw new Error('工作流转换失败，请检查工作流节点是否完整');
+        }
+      }
+      const flags = analyzeGraph(graph);
+      return { ...entry, graph, ...flags };
+    }
     const id = String(workflowId || '');
     if (!this.workflowGraphs || this.workflowBase !== baseURL) {
       await this.listWorkflows();
@@ -1348,9 +2036,18 @@ class ComfyService {
     return path.join(this._loraBackupDir(), hash + '.json');
   }
 
-  _scanLoras() {
-    const root = path.join(this.modelRoot, 'loras');
+  _scanLoras(workflowName) {
+    const roots = [];
+    if (workflowName) {
+      roots.push(path.join(this._workflowsRoot(), workflowName, 'loras'));
+    } else {
+      roots.push(path.join(this.modelRoot, 'loras'));
+      for (const name of this._listWorkflowFolderNames()) {
+        roots.push(path.join(this._workflowsRoot(), name, 'loras'));
+      }
+    }
     const results = [];
+    const seen = new Set();
     const walk = (dir, rel, depth) => {
       if (depth > 6) return;
       let entries;
@@ -1368,24 +2065,62 @@ class ComfyService {
           entry.isFile() &&
           LORA_FILE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
         ) {
-          results.push(relName);
+          if (!seen.has(relName)) {
+            seen.add(relName);
+            results.push(relName);
+          }
         }
       }
     };
-    walk(root, '', 0);
+    for (const root of roots) {
+      try {
+        if (!fs.statSync(root).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      walk(root, '', 0);
+    }
     results.sort((a, b) => a.localeCompare(b, 'zh-CN', { sensitivity: 'base' }));
     return results;
   }
 
-  _readBuiltinLoraConfig() {
+  _loraConfigMap() {
     const file = this._loraConfigPath();
-    if (!fs.existsSync(file)) return null;
-    const raw = readJsonSafe(file, null);
-    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.entries)) return null;
+    const raw = readJsonSafe(file, {});
+    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const map =
+      obj.workflows && typeof obj.workflows === 'object' && !Array.isArray(obj.workflows)
+        ? { ...obj.workflows }
+        : {};
+    if (Array.isArray(obj.entries) && !Object.prototype.hasOwnProperty.call(map, 'builtin:Krea2')) {
+      map['builtin:Krea2'] = obj.entries;
+    }
+    return map;
+  }
+
+  _readBuiltinLoraConfig(workflowId) {
+    const map = this._loraConfigMap();
+    if (!Object.prototype.hasOwnProperty.call(map, workflowId)) return null;
     try {
-      return normalizeLoraEntries(raw.entries);
+      return normalizeLoraEntries(map[workflowId]);
     } catch {
       return null;
+    }
+  }
+
+  _writeBuiltinLoraConfig(workflowId, entries) {
+    const map = this._loraConfigMap();
+    map[workflowId] = entries;
+    writeJsonAtomic(this._loraConfigPath(), { workflows: map });
+  }
+
+  _removeBuiltinLoraConfig(workflowId) {
+    const map = this._loraConfigMap();
+    delete map[workflowId];
+    if (Object.keys(map).length) {
+      writeJsonAtomic(this._loraConfigPath(), { workflows: map });
+    } else {
+      fs.rmSync(this._loraConfigPath(), { force: true });
     }
   }
 
@@ -1442,14 +2177,17 @@ class ComfyService {
     const input = payload && typeof payload === 'object' ? payload : {};
     const loras = this._scanLoras();
     if (this.mode() === 'builtin') {
-      const entry = this.builtinWorkflowEntry();
-      const info = analyzeApiLoraChain(entry.graph);
-      const saved = this._readBuiltinLoraConfig();
+      this._ensureDefaultWorkflowFolder();
+      this.builtinWorkflows = this._scanBuiltinWorkflowEntries();
+      const workflowId = String(input.workflowId || 'builtin:Krea2');
+      const entry = this._builtinWorkflowEntry(workflowId);
+      const info = analyzeWorkflowLora(entry.raw);
+      const saved = this._readBuiltinLoraConfig(entry.id);
       return {
         mode: 'builtin',
-        workflowId: 'builtin',
+        workflowId: entry.id,
         workflowName: entry.name,
-        loras,
+        loras: this._scanLoras(entry.name),
         entries: saved !== null ? saved : info.entries,
         canRestore: saved !== null,
       };
@@ -1478,9 +2216,12 @@ class ComfyService {
     const input = payload && typeof payload === 'object' ? payload : {};
     const entries = normalizeLoraEntries(input.entries);
     if (this.mode() === 'builtin') {
-      const graph = this.loadBuiltinGraph();
-      replaceApiLoraChain(JSON.parse(JSON.stringify(graph)), entries);
-      writeJsonAtomic(this._loraConfigPath(), { entries });
+      this._ensureDefaultWorkflowFolder();
+      this.builtinWorkflows = this._scanBuiltinWorkflowEntries();
+      const workflowId = String(input.workflowId || 'builtin:Krea2');
+      const entry = this._builtinWorkflowEntry(workflowId);
+      replaceWorkflowLora(entry.raw, entries);
+      this._writeBuiltinLoraConfig(entry.id, entries);
       return { saved: true, entries };
     }
     if (!entries.length) {
@@ -1507,9 +2248,12 @@ class ComfyService {
   async resetLora(payload) {
     const input = payload && typeof payload === 'object' ? payload : {};
     if (this.mode() === 'builtin') {
-      await fs.promises.rm(this._loraConfigPath(), { force: true }).catch(() => {});
-      const entry = this.builtinWorkflowEntry();
-      const info = analyzeApiLoraChain(entry.graph);
+      this._ensureDefaultWorkflowFolder();
+      this.builtinWorkflows = this._scanBuiltinWorkflowEntries();
+      const workflowId = String(input.workflowId || 'builtin:Krea2');
+      const entry = this._builtinWorkflowEntry(workflowId);
+      const info = analyzeWorkflowLora(entry.raw);
+      this._removeBuiltinLoraConfig(entry.id);
       return { reset: true, entries: info.entries, canRestore: false };
     }
     const workflowId = String(input.workflowId || '');
@@ -1545,16 +2289,26 @@ class ComfyService {
     const baseURL = prepared.baseURL;
     const prompt = String(input.prompt || '').slice(0, MAX_PROMPT_CHARS);
     const negativePrompt = String(input.negativePrompt || '').slice(0, MAX_PROMPT_CHARS);
-    const workflowId = mode === 'builtin' ? 'builtin' : String(input.workflowId || '');
-    if (!workflowId) throw new Error('请先选择工作流');
+    const referenceImages = (Array.isArray(input.images)
+      ? input.images
+      : Array.isArray(input.imagePaths)
+        ? input.imagePaths
+        : []
+    )
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .filter(Boolean)
+      .slice(0, 2);
+    let workflowId = String(input.workflowId || '');
+    if (mode !== 'builtin' && !workflowId) throw new Error('请先选择工作流');
     const { ratio, size } = resolveResolution(
       String(input.ratioId || DEFAULT_RATIO_ID),
       input.sizeKey ? String(input.sizeKey) : ''
     );
     const entry = await this.resolveWorkflowGraph(workflowId, baseURL, mode);
+    workflowId = entry.id || workflowId;
     const graph = JSON.parse(JSON.stringify(entry.graph));
     if (mode === 'builtin') {
-      const savedLoras = this._readBuiltinLoraConfig();
+      const savedLoras = this._readBuiltinLoraConfig(workflowId);
       if (savedLoras !== null) {
         try {
           replaceApiLoraChain(graph, savedLoras);
@@ -1563,6 +2317,35 @@ class ComfyService {
             '保存的 LoRA 设置无法应用到内置工作流：' + ((err && err.message) || String(err))
           );
         }
+      }
+    }
+    if (referenceImages.length) {
+      const loadIds = Object.keys(graph)
+        .filter((id) => graph[id] && String(graph[id].class_type || '') === 'LoadImage')
+        .sort((a, b) => Number(a) - Number(b) || a.localeCompare(b));
+      const uploadCount = Math.min(loadIds.length, referenceImages.length);
+      for (let i = 0; i < uploadCount; i += 1) {
+        const uploaded = await this._uploadReferenceImage(baseURL, referenceImages[i]);
+        if (!graph[loadIds[i]].inputs || typeof graph[loadIds[i]].inputs !== 'object') {
+          graph[loadIds[i]].inputs = {};
+        }
+        graph[loadIds[i]].inputs.image = uploaded;
+      }
+      // 只导入少量参考图时，跳过工作流里多余的图片输入节点，避免使用默认占位图片
+      for (let i = uploadCount; i < loadIds.length; i += 1) {
+        const unusedId = loadIds[i];
+        for (const nodeId of Object.keys(graph)) {
+          if (nodeId === unusedId) continue;
+          const node = graph[nodeId];
+          if (!node || !node.inputs || typeof node.inputs !== 'object') continue;
+          for (const key of Object.keys(node.inputs)) {
+            const value = node.inputs[key];
+            if (Array.isArray(value) && value.length >= 2 && String(value[0]) === String(unusedId)) {
+              delete node.inputs[key];
+            }
+          }
+        }
+        delete graph[unusedId];
       }
     }
     const seed = crypto.randomBytes(4).readUInt32BE(0);
@@ -1963,6 +2746,48 @@ class ComfyService {
     }
     this.results.clear();
     return { cleared: count };
+  }
+
+  async _uploadReferenceImage(baseURL, filePath) {
+    const source = String(filePath || '').trim();
+    if (!source) throw new Error('参考图路径为空');
+    let stat;
+    try {
+      stat = await fs.promises.stat(source);
+    } catch {
+      throw new Error('参考图不存在：' + source);
+    }
+    if (!stat.isFile()) throw new Error('参考图不是文件：' + source);
+    if (stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) throw new Error('参考图大小异常');
+    const bytes = await fs.promises.readFile(source);
+    const ext = sniffImageExtension(bytes);
+    if (!ext) throw new Error('参考图不是可识别的图片格式：' + path.basename(source));
+    const mimeByExt = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.bmp': 'image/bmp',
+      '.avif': 'image/avif',
+    };
+    const fileName = `ref_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const form = new FormData();
+    form.append('image', new Blob([bytes], { type: mimeByExt[ext] || 'application/octet-stream' }), fileName);
+    form.append('type', 'input');
+    form.append('overwrite', 'true');
+    const res = await fetch(joinUrl(baseURL, '/upload/image'), {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(60000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const detail = (data && (data.error || data.message)) || `HTTP ${res.status}`;
+      throw new Error('上传参考图失败：' + String(detail));
+    }
+    const name = String((data && data.name) || '').trim();
+    if (!name) throw new Error('ComfyUI 没有返回参考图文件名');
+    return data && data.subfolder ? `${data.subfolder}/${name}` : name;
   }
 }
 

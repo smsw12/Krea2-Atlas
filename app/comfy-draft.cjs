@@ -348,11 +348,12 @@ function isWidgetSpec(spec) {
 /** 把 ComfyUI 前端 UI 格式工作流转成 API prompt 格式（依赖 /object_info 判断 widget 顺序）。 */
 function uiGraphToApi(uiGraph, objectInfo) {
   if (!uiGraph || typeof uiGraph !== 'object' || !Array.isArray(uiGraph.nodes)) return null
-  if (!objectInfo || typeof objectInfo !== 'object') return null
-  const nodesById = new Map()
-  for (const node of uiGraph.nodes) {
-    if (!node || typeof node !== 'object' || node.id === undefined || node.id === null) continue
-    nodesById.set(String(node.id), node)
+  const infoRoot = objectInfo && typeof objectInfo === 'object' ? objectInfo : null
+  const hasInfo = !!(infoRoot && Object.keys(infoRoot).length > 0)
+  const definitions = new Map()
+  const rawSubgraphs = Array.isArray(uiGraph.definitions?.subgraphs) ? uiGraph.definitions.subgraphs : []
+  for (const def of rawSubgraphs) {
+    if (def && typeof def === 'object' && def.id !== undefined && def.id !== null) definitions.set(String(def.id), def)
   }
   const linkTypeCompatible = (a, b) => {
     const left = String(a ?? '').trim()
@@ -362,89 +363,241 @@ function uiGraphToApi(uiGraph, objectInfo) {
     const rightTypes = right.split(',').map((value) => value.trim())
     return leftTypes.some((value) => value === '*' || rightTypes.includes(value))
   }
-  const links = new Map()
-  for (const link of Array.isArray(uiGraph.links) ? uiGraph.links : []) {
-    if (Array.isArray(link) && link.length >= 5) {
-      links.set(link[0], {
-        originId: String(link[1]),
-        originSlot: Number(link[2]) || 0,
-        type: link[5] ?? '',
-      })
-    } else if (link && typeof link === 'object' && link.id !== undefined) {
-      links.set(link.id, {
-        originId: String(link.origin_id),
-        originSlot: Number(link.origin_slot) || 0,
-        type: link.type ?? '',
-      })
+  const normalizeLinks = (container) => {
+    const map = new Map()
+    for (const link of Array.isArray(container.links) ? container.links : []) {
+      if (Array.isArray(link) && link.length >= 5) {
+        map.set(String(link[0]), {
+          id: link[0],
+          originId: String(link[1]),
+          originSlot: Number(link[2]) || 0,
+          targetId: String(link[3]),
+          targetSlot: Number(link[4]) || 0,
+          type: link[5] ?? '',
+        })
+      } else if (link && typeof link === 'object' && link.id !== undefined) {
+        map.set(String(link.id), {
+          id: link.id,
+          originId: String(link.origin_id),
+          originSlot: Number(link.origin_slot) || 0,
+          targetId: String(link.target_id),
+          targetSlot: Number(link.target_slot) || 0,
+          type: link.type ?? '',
+        })
+      }
     }
+    return map
   }
-  const resolved = new Map()
-  // 解析一条连线的真实来源：被旁路（mode=4）的节点按 ComfyUI 规则用同类型输入顶替输出。
-  const resolveLink = (linkId, visiting = new Set()) => {
-    const key = String(linkId)
-    if (resolved.has(key)) return resolved.get(key)
-    if (visiting.has(key)) return null
-    const link = links.get(linkId) ?? links.get(key)
-    if (!link) return null
-    const origin = nodesById.get(link.originId)
-    if (!origin || origin.mode === 2) return null
-    if (origin.mode !== 4) {
-      const source = [link.originId, link.originSlot]
+  const isFrontendOnly = (type) => ['Note', 'MarkdownNote', 'PrimitiveNode'].includes(type)
+  const graph = {}
+  const instanceCache = new Map()
+
+  function convertGraph(root, prefix, boundaryValues) {
+    const nodesById = new Map()
+    for (const node of Array.isArray(root.nodes) ? root.nodes : []) {
+      if (!node || typeof node !== 'object' || node.id === undefined || node.id === null) continue
+      nodesById.set(String(node.id), node)
+    }
+    const links = normalizeLinks(root)
+    const resolved = new Map()
+    const expanding = new Set()
+
+    function findSpec(type, name) {
+      if (!hasInfo) return null
+      const info = infoRoot[type]
+      if (!info) return null
+      const specs = [
+        ...Object.entries(info.input?.required ?? {}),
+        ...Object.entries(info.input?.optional ?? {}),
+      ]
+      const hit = specs.find(([key]) => key === name)
+      return hit ? hit[1] : null
+    }
+
+    // 从 UI 节点 /widgets_values 中提取字面量输入。
+    function literalInputs(node, type) {
+      const inputs = {}
+      const values = node.widgets_values
+      const inputInfo = hasInfo ? infoRoot[type]?.input : null
+      const specNames = new Set([
+        ...Object.keys(inputInfo?.required ?? {}),
+        ...Object.keys(inputInfo?.optional ?? {}),
+      ])
+      const isAllowed = (name) => {
+        if (!hasInfo) return true
+        if (specNames.has(name)) return true
+        const dot = name.indexOf('.')
+        return dot > 0 && specNames.has(name.slice(0, dot))
+      }
+      const uiWidgets = (Array.isArray(node.inputs) ? node.inputs : []).filter((input) => input && input.widget)
+      if (uiWidgets.length > 0) {
+        if (Array.isArray(values)) {
+          let index = 0
+          for (const widget of uiWidgets) {
+            if (index >= values.length) break
+            const name = widget.name || widget.widget?.name
+            if (typeof name === 'string' && isAllowed(name)) inputs[name] = values[index]
+            index += 1
+            const spec = findSpec(type, name)
+            if (spec && spec[1] && typeof spec[1] === 'object' && spec[1].control_after_generate === true) index += 1
+          }
+        } else if (values && typeof values === 'object') {
+          for (const widget of uiWidgets) {
+            const name = widget.name || widget.widget?.name
+            if (typeof name === 'string' && isAllowed(name) && Object.prototype.hasOwnProperty.call(values, name)) inputs[name] = values[name]
+            else if (widget.widget?.name && isAllowed(name) && Object.prototype.hasOwnProperty.call(values, widget.widget.name)) inputs[name] = values[widget.widget.name]
+          }
+        }
+        return inputs
+      }
+      if (!hasInfo) return inputs
+      const info = infoRoot[type]
+      if (!info) return inputs
+      const specs = [
+        ...Object.entries(info.input?.required ?? {}),
+        ...Object.entries(info.input?.optional ?? {}),
+      ]
+      const legacy = (specs, vals, target) => {
+        let index = 0
+        for (const [name, spec] of specs) {
+          if (!isWidgetSpec(spec)) continue
+          if (index >= vals.length) break
+          target[name] = vals[index]
+          index += 1
+          if (spec[1] && typeof spec[1] === 'object' && spec[1].control_after_generate === true) index += 1
+        }
+      }
+      if (Array.isArray(values)) legacy(specs, values, inputs)
+      else if (values && typeof values === 'object') {
+        for (const [name, spec] of specs) {
+          if (isWidgetSpec(spec) && Object.prototype.hasOwnProperty.call(values, name)) inputs[name] = values[name]
+        }
+      }
+      return inputs
+    }
+
+    function expandInstance(instance) {
+      const key = prefix + String(instance.id)
+      if (instanceCache.has(key)) return instanceCache.get(key)
+      if (expanding.has(key)) return []
+      expanding.add(key)
+      const def = definitions.get(String(instance.type))
+      if (!def) {
+        expanding.delete(key)
+        return []
+      }
+      const inputSources = []
+      const instanceInputs = Array.isArray(instance.inputs) ? instance.inputs : (Array.isArray(def.inputs) ? def.inputs : [])
+      const values = instance.widgets_values
+      let widgetIndex = 0
+      for (let index = 0; index < instanceInputs.length; index += 1) {
+        const input = instanceInputs[index] || def.inputs?.[index] || {}
+        let source = null
+        if (input.link !== null && input.link !== undefined) source = resolveLink(input.link)
+        if (input.widget) {
+          if (!source) {
+            if (Array.isArray(values)) {
+              if (widgetIndex < values.length) source = { value: values[widgetIndex] }
+            } else if (values && typeof values === 'object' && Object.prototype.hasOwnProperty.call(values, input.name)) {
+              source = { value: values[input.name] }
+            }
+          }
+          if (Array.isArray(values)) widgetIndex += 1
+        }
+        inputSources[index] = source || null
+      }
+      const childPrefix = prefix + String(instance.id) + ':'
+      const result = convertGraph(def, childPrefix, inputSources)
+      instanceCache.set(key, result.outputSources)
+      expanding.delete(key)
+      return result.outputSources
+    }
+
+    // 解析一条连线的真实来源：可能来自普通节点输出、子图实例输出、子图边界输入或旁路节点。
+    const resolveLink = (linkId, visiting = new Set()) => {
+      const key = String(linkId)
+      if (resolved.has(key)) return resolved.get(key)
+      if (visiting.has(key)) return null
+      const link = links.get(key)
+      if (!link) return null
+      if (link.originId === '-10') {
+        const source = boundaryValues && boundaryValues[link.originSlot] ? boundaryValues[link.originSlot] : null
+        resolved.set(key, source)
+        return source
+      }
+      const origin = nodesById.get(link.originId)
+      if (!origin || origin.mode === 2) {
+        resolved.set(key, null)
+        return null
+      }
+      const originType = String(origin.type ?? '')
+      if (definitions.has(originType)) {
+        const outputs = expandInstance(origin)
+        const source = outputs[link.originSlot] || null
+        resolved.set(key, source)
+        return source
+      }
+      if (origin.mode !== 4 && originType !== 'Reroute' && originType !== 'PrimitiveNode') {
+        const source = { ref: [prefix + String(origin.id), link.originSlot] }
+        resolved.set(key, source)
+        return source
+      }
+      if (originType === 'PrimitiveNode') {
+        const vals = Array.isArray(origin.widgets_values) ? origin.widgets_values : []
+        const source = vals.length ? { value: vals[0] } : null
+        resolved.set(key, source)
+        return source
+      }
+      const inputs = Array.isArray(origin.inputs) ? origin.inputs : []
+      const outputs = Array.isArray(origin.outputs) ? origin.outputs : []
+      const outputType = outputs[link.originSlot]?.type
+      const targetType = link.type || outputType
+      const matches = (input) =>
+        input &&
+        typeof input === 'object' &&
+        linkTypeCompatible(input.type, outputType) &&
+        linkTypeCompatible(input.type, targetType)
+      const byIndex = inputs[link.originSlot]
+      const input = matches(byIndex) ? byIndex : inputs.find(matches) || (originType === 'Reroute' ? inputs[0] : null)
+      visiting.add(key)
+      const source = input && input.link !== null && input.link !== undefined ? resolveLink(input.link, visiting) : null
+      visiting.delete(key)
       resolved.set(key, source)
       return source
     }
-    const inputs = Array.isArray(origin.inputs) ? origin.inputs : []
-    const outputs = Array.isArray(origin.outputs) ? origin.outputs : []
-    const outputType = outputs[link.originSlot]?.type
-    const targetType = link.type || outputType
-    const matches = (input) =>
-      input &&
-      typeof input === 'object' &&
-      linkTypeCompatible(input.type, outputType) &&
-      linkTypeCompatible(input.type, targetType)
-    const byIndex = inputs[link.originSlot]
-    const input = matches(byIndex) ? byIndex : inputs.find(matches)
-    visiting.add(key)
-    const source = input && input.link !== null && input.link !== undefined ? resolveLink(input.link, visiting) : null
-    visiting.delete(key)
-    resolved.set(key, source)
-    return source
-  }
-  const graph = {}
-  for (const node of uiGraph.nodes) {
-    if (!node || typeof node !== 'object' || node.id === undefined || node.id === null) continue
-    if (node.mode === 2 || node.mode === 4) continue
-    const type = String(node.type ?? '')
-    const info = objectInfo[type]
-    if (!info || typeof info !== 'object') continue
-    const specs = [
-      ...Object.entries(info.input?.required ?? {}),
-      ...Object.entries(info.input?.optional ?? {}),
-    ]
-    const inputs = {}
-    const values = node.widgets_values
-    if (values && typeof values === 'object' && !Array.isArray(values)) {
-      for (const [name, spec] of specs) {
-        if (isWidgetSpec(spec) && Object.prototype.hasOwnProperty.call(values, name)) inputs[name] = values[name]
+
+    for (const node of Array.isArray(root.nodes) ? root.nodes : []) {
+      if (!node || typeof node !== 'object' || node.id === undefined || node.id === null) continue
+      if (node.mode === 2 || node.mode === 4) continue
+      const type = String(node.type ?? '')
+      if (isFrontendOnly(type)) continue
+      if (definitions.has(type)) {
+        expandInstance(node)
+        continue
       }
-    } else if (Array.isArray(values)) {
-      let index = 0
-      for (const [name, spec] of specs) {
-        if (!isWidgetSpec(spec)) continue
-        if (index >= values.length) break
-        inputs[name] = values[index]
-        index += 1
-        if (spec[1] && typeof spec[1] === 'object' && spec[1].control_after_generate === true) index += 1
+      if (hasInfo && !infoRoot[type]) continue
+      const inputs = literalInputs(node, type)
+      for (const input of Array.isArray(node.inputs) ? node.inputs : []) {
+        if (!input || typeof input !== 'object' || input.link === null || input.link === undefined) continue
+        const source = resolveLink(input.link)
+        if (!source || typeof input.name !== 'string') continue
+        if (Object.prototype.hasOwnProperty.call(source, 'ref')) inputs[input.name] = source.ref
+        else if (Object.prototype.hasOwnProperty.call(source, 'value')) inputs[input.name] = source.value
       }
+      graph[prefix + String(node.id)] = { class_type: type, inputs }
     }
-    for (const input of Array.isArray(node.inputs) ? node.inputs : []) {
-      if (!input || typeof input !== 'object' || input.link === null || input.link === undefined) continue
-      const source = resolveLink(input.link)
-      if (source && typeof input.name === 'string') inputs[input.name] = source
+    // 子图边界输出：target_id = -20 的连线。
+    const outputSources = []
+    for (const link of links.values()) {
+      if (link.targetId !== '-20') continue
+      const source = resolveLink(link.id)
+      if (source) outputSources[link.targetSlot] = source
     }
-    graph[String(node.id)] = { class_type: type, inputs }
+    return { outputSources }
   }
-  return graph
+
+  const result = convertGraph(uiGraph, '', null)
+  return result && Object.keys(graph).length ? graph : null
 }
 
 module.exports = { DRAFT_PREFIX, readLevelDb, readCanvasDrafts, uiGraphToApi };

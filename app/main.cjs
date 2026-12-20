@@ -15,9 +15,12 @@ const {
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const os = require('node:os');
+const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { Library, isSafeMediaName } = require('./library.cjs');
 const { renumberGallery } = require('./gallery-renumber.cjs');
+const { renumberReferences } = require('./reference-renumber.cjs');
 const { ComfyService } = require('./comfy.cjs');
 const { AiService } = require('./ai.cjs');
 const {
@@ -43,6 +46,7 @@ function resolveDataRoot() {
 const DATA_ROOT = resolveDataRoot();
 const MEDIA_SCHEME = 'krea-media';
 const GALLERY_DIR_NAME = '图库';
+const REFERENCE_DIR_NAME = 'ReferenceImages';
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif']);
 const MAX_MEDIA_BYTES = 80 * 1024 * 1024;
 const MAX_GALLERY_READ = 24;
@@ -57,6 +61,10 @@ app.setPath(
     ? path.join(path.resolve(process.env.KREA2_DATA_DIR), '.runtime')
     : path.join(DATA_ROOT, 'data', '.runtime')
 );
+/* 修复 Windows 最大化后 Chromium 遮挡检测导致的界面局部卡死 */
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -76,6 +84,10 @@ if (!app.requestSingleInstanceLock()) {
   let dataDir = '';
   let mediaDir = '';
   let galleryDir = '';
+  let referenceDir = '';
+  let referenceWatcher = null;
+  let referenceScanTimer = null;
+  let referenceSyncChain = Promise.resolve();
   let comfy = null;
   let ai = null;
   let rendererDirty = false;
@@ -104,13 +116,26 @@ if (!app.requestSingleInstanceLock()) {
     return path.join(DATA_ROOT, GALLERY_DIR_NAME);
   }
 
+  function resolveReferenceDir() {
+    if (process.env.KREA2_REFERENCE_DIR) return path.resolve(process.env.KREA2_REFERENCE_DIR);
+    return path.join(DATA_ROOT, REFERENCE_DIR_NAME);
+  }
+
   function resolveModelRoot() {
     if (process.env.KREA2_MODEL_ROOT) return path.resolve(process.env.KREA2_MODEL_ROOT);
     if (EDITION === 'builtin') {
-      const own = path.join(EXE_DIR, 'diffusion_models');
-      if (!fs.existsSync(own)) {
+      const ownWorkflows = path.join(EXE_DIR, 'workflows');
+      let ownHasWorkflows = false;
+      try {
+        ownHasWorkflows =
+          fs.existsSync(ownWorkflows) &&
+          fs.readdirSync(ownWorkflows, { withFileTypes: true }).some((entry) => entry.isDirectory());
+      } catch {
+        ownHasWorkflows = false;
+      }
+      if (!ownHasWorkflows) {
         const siblingFull = path.resolve(EXE_DIR, '..', 'K-图鉴');
-        if (fs.existsSync(path.join(siblingFull, 'diffusion_models'))) return siblingFull;
+        if (fs.existsSync(path.join(siblingFull, 'workflows'))) return siblingFull;
       }
     }
     return DATA_ROOT;
@@ -121,6 +146,91 @@ if (!app.requestSingleInstanceLock()) {
       return JSON.parse(fs.readFileSync(filePath, 'utf8'));
     } catch {
       return fallback;
+    }
+  }
+
+  function readCpuTimes() {
+    const cpus = os.cpus();
+    let idle = 0;
+    let total = 0;
+    for (const cpu of cpus) {
+      const times = (cpu && cpu.times) || {};
+      idle += Number(times.idle) || 0;
+      total +=
+        (Number(times.user) || 0) +
+        (Number(times.nice) || 0) +
+        (Number(times.sys) || 0) +
+        (Number(times.irq) || 0) +
+        (Number(times.idle) || 0);
+    }
+    return { idle, total };
+  }
+
+  let lastCpuTimes = readCpuTimes();
+  let cachedSystemUsage = null;
+  let cachedSystemUsageAt = 0;
+  let systemUsagePending = null;
+
+  function readGpuUsage() {
+    return new Promise((resolve) => {
+      execFile(
+        'nvidia-smi',
+        ['--query-gpu=memory.used,memory.total', '--format=csv,noheader,nounits'],
+        { timeout: 1500, windowsHide: true },
+        (err, stdout) => {
+          if (err) return resolve(null);
+          const line = String(stdout || '')
+            .split(/\r?\n/)
+            .map((item) => item.trim())
+            .find(Boolean);
+          if (!line) return resolve(null);
+          const parts = line.split(',').map((item) => Number(item.trim()));
+          const usedMiB = parts[0];
+          const totalMiB = parts[1];
+          if (!Number.isFinite(usedMiB) || !Number.isFinite(totalMiB) || totalMiB <= 0) {
+            return resolve(null);
+          }
+          resolve({
+            usedBytes: usedMiB * 1024 * 1024,
+            totalBytes: totalMiB * 1024 * 1024,
+            percent: Math.round((usedMiB / totalMiB) * 100),
+          });
+        }
+      );
+    });
+  }
+
+  async function readSystemUsage() {
+    const now = Date.now();
+    if (cachedSystemUsage && now - cachedSystemUsageAt < 1000) return cachedSystemUsage;
+    if (systemUsagePending) return systemUsagePending;
+    systemUsagePending = (async () => {
+      const currentCpu = readCpuTimes();
+      const totalDelta = currentCpu.total - lastCpuTimes.total;
+      const idleDelta = currentCpu.idle - lastCpuTimes.idle;
+      lastCpuTimes = currentCpu;
+      const cpuPercent =
+        totalDelta > 0 ? Math.max(0, Math.min(100, Math.round((1 - idleDelta / totalDelta) * 100))) : 0;
+      const totalMem = os.totalmem();
+      const freeMem = os.freemem();
+      const usedMem = Math.max(0, totalMem - freeMem);
+      const gpu = await readGpuUsage();
+      cachedSystemUsage = {
+        cpuPercent,
+        memoryUsedBytes: usedMem,
+        memoryTotalBytes: totalMem,
+        memoryPercent: totalMem > 0 ? Math.round((usedMem / totalMem) * 100) : 0,
+        gpuUsedBytes: gpu ? gpu.usedBytes : null,
+        gpuTotalBytes: gpu ? gpu.totalBytes : null,
+        gpuPercent: gpu ? gpu.percent : null,
+      };
+      cachedSystemUsageAt = Date.now();
+      return cachedSystemUsage;
+    })();
+    try {
+      return await systemUsagePending;
+    } finally {
+      systemUsagePending = null;
     }
   }
 
@@ -243,6 +353,90 @@ if (!app.requestSingleInstanceLock()) {
     return files;
   }
 
+  async function syncReferenceFolder() {
+    const dir = referenceDir;
+    if (!dir) return null;
+    const task = async () => {
+      try {
+        await fs.promises.mkdir(dir, { recursive: true });
+        const result = await renumberReferences(dir);
+        if (result.renamed.length && mainWindow && !mainWindow.isDestroyed()) {
+          try {
+            mainWindow.webContents.send('reference:changed');
+          } catch {
+            /* 窗口可能正在关闭 */
+          }
+        }
+        return result;
+      } catch (err) {
+        console.error('参考图文件夹同步失败：', err && err.message ? err.message : err);
+        if (!isQuitting && referenceDir) {
+          if (referenceScanTimer) clearTimeout(referenceScanTimer);
+          referenceScanTimer = setTimeout(() => {
+            referenceScanTimer = null;
+            void syncReferenceFolder();
+          }, 1000);
+        }
+        return null;
+      }
+    };
+    const next = referenceSyncChain.then(task, task);
+    referenceSyncChain = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  function scheduleReferenceSync() {
+    if (referenceScanTimer) clearTimeout(referenceScanTimer);
+    referenceScanTimer = setTimeout(() => {
+      referenceScanTimer = null;
+      void syncReferenceFolder();
+    }, 200);
+  }
+
+  function startReferenceWatcher() {
+    if (referenceWatcher || !referenceDir) return;
+    try {
+      referenceWatcher = fs.watch(referenceDir, { persistent: false }, () => {
+        scheduleReferenceSync();
+      });
+      referenceWatcher.on('error', () => {
+        try {
+          if (referenceWatcher) referenceWatcher.close();
+        } catch {
+          /* ignore */
+        }
+        referenceWatcher = null;
+        if (!isQuitting && referenceDir) {
+          setTimeout(() => startReferenceWatcher(), 1000);
+        }
+      });
+    } catch (err) {
+      console.error('启动参考图文件夹监听失败：', err && err.message ? err.message : err);
+    }
+  }
+
+  async function listReferenceImages() {
+    if (!referenceDir) throw new Error('参考图文件夹尚未初始化');
+    await fs.promises.mkdir(referenceDir, { recursive: true });
+    // 扫描前先把新放进来的图片自动命名为 参考N；并发调用通过 referenceSyncChain 串行化。
+    await syncReferenceFolder();
+    const entries = await fs.promises.readdir(referenceDir, { withFileTypes: true });
+    const files = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !isSafeGalleryName(entry.name)) continue;
+      const filePath = path.join(referenceDir, entry.name);
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (!stat.isFile()) continue;
+        files.push({ name: entry.name, path: filePath, size: stat.size, mtimeMs: stat.mtimeMs });
+      } catch {
+        /* 扫描时文件被移走，忽略 */
+      }
+    }
+    files.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+    return files;
+  }
+
   function drainThumbQueue() {
     while (thumbActive < 2 && thumbQueue.length) {
       const job = thumbQueue.shift();
@@ -354,11 +548,18 @@ if (!app.requestSingleInstanceLock()) {
         const url = new URL(request.url);
         const name = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
         const isGallery = url.hostname === 'gallery';
+        const isReference = url.hostname === 'reference';
         const isResult = url.hostname === 'result';
-        const baseDir = isGallery ? galleryDir : isResult ? (comfy ? comfy.resultDir : '') : mediaDir;
+        const baseDir = isReference
+          ? referenceDir
+          : isGallery
+            ? galleryDir
+            : isResult
+              ? (comfy ? comfy.resultDir : '')
+              : mediaDir;
         const valid = isResult
           ? isSafeResultName(name)
-          : isGallery
+          : isGallery || isReference
             ? isSafeGalleryName(name)
             : isSafeMediaName(name);
         if (!baseDir || !valid) {
@@ -455,15 +656,52 @@ if (!app.requestSingleInstanceLock()) {
         sandbox: false,
         spellcheck: false,
         enableWebSQL: false,
-        backgroundThrottling: true,
+        backgroundThrottling: false,
       },
     });
 
     Menu.setApplicationMenu(null);
     mainWindow.setMenuBarVisibility(false);
+    let maximizeSyncPending = false;
+    const scheduleRendererViewportSync = () => {
+      if (process.platform !== 'win32') return;
+      if (maximizeSyncPending) return;
+      maximizeSyncPending = true;
+      setImmediate(() => {
+        maximizeSyncPending = false;
+        if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isMaximized()) return;
+        try {
+          if (!mainWindow.webContents.isDestroyed()) {
+            // Windows 原生最大化后同步重新布局根视图，避免渲染区域停留在旧尺寸导致整页无响应。
+            mainWindow.setContentView(mainWindow.contentView);
+            mainWindow.webContents.invalidate();
+          }
+        } catch {
+          /* ignore */
+        }
+      });
+    };
     mainWindow.once('ready-to-show', () => {
       if (mainWindow) mainWindow.show();
     });
+    mainWindow.on('maximize', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      try {
+        mainWindow.webContents.send('window:state-changed', { maximized: true });
+      } catch {
+        /* ignore */
+      }
+      scheduleRendererViewportSync();
+    });
+    mainWindow.on('unmaximize', () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      try {
+        mainWindow.webContents.send('window:state-changed', { maximized: false });
+      } catch {
+        /* ignore */
+      }
+    });
+    mainWindow.on('resize', scheduleRendererViewportSync);
     mainWindow.on('close', onWindowClose);
     mainWindow.on('closed', () => {
       mainWindow = null;
@@ -513,6 +751,11 @@ if (!app.requestSingleInstanceLock()) {
     handle('gallery:list', async () => {
       if (!galleryDir) throw new Error('画廊文件夹尚未初始化');
       return { dir: galleryDir, files: await listGalleryImages() };
+    });
+
+    handle('reference:list', async () => {
+      if (!referenceDir) throw new Error('参考图文件夹尚未初始化');
+      return { dir: referenceDir, files: await listReferenceImages() };
     });
 
     handle('gallery:import', async (payload) => {
@@ -649,6 +892,14 @@ if (!app.requestSingleInstanceLock()) {
       return {};
     });
 
+    handle('app:openReferenceFolder', async () => {
+      if (!referenceDir) throw new Error('参考图文件夹尚未初始化');
+      await fs.promises.mkdir(referenceDir, { recursive: true });
+      const err = await shell.openPath(referenceDir);
+      if (err) throw new Error(err);
+      return {};
+    });
+
     handle('app:openExternal', async (payload) => {
       const url = String((payload && payload.url) || '');
       if (!/^https:\/\/github\.com\/smsw12\/Krea2-Atlas(?:[\/?#]|$)/i.test(url)) {
@@ -677,6 +928,7 @@ if (!app.requestSingleInstanceLock()) {
     });
 
     handle('settings:get', async () => ({ settings: { ...appSettings }, edition: EDITION }));
+    handle('system:usage', async () => readSystemUsage());
     handle('settings:update', async (payload) => {
       const input = payload && typeof payload === 'object' ? payload : {};
       if (Object.prototype.hasOwnProperty.call(input, 'autoStart')) {
@@ -712,6 +964,7 @@ if (!app.requestSingleInstanceLock()) {
 
     handle('comfy:status', async () => comfy.status());
     handle('comfy:prepare', async () => comfy.prepare());
+    handle('comfy:stop', async () => comfy.stop());
     handle('comfy:workflows', async (payload) => {
       const res = await comfy.listWorkflows(payload);
       return {
@@ -720,6 +973,9 @@ if (!app.requestSingleInstanceLock()) {
         defaultSize: appSettings.defaultSize,
       };
     });
+    handle('comfy:workflowCheck', async (payload) => comfy.checkWorkflow(payload));
+    handle('comfy:workflowCreate', async (payload) => comfy.createWorkflow(payload));
+    handle('comfy:workflowImport', async (payload) => comfy.importWorkflow(payload));
     handle('comfy:lora', async (payload) => comfy.loraState(payload));
     handle('comfy:loraSave', async (payload) => comfy.saveLora(payload));
     handle('comfy:loraReset', async (payload) => comfy.resetLora(payload));
@@ -746,6 +1002,8 @@ if (!app.requestSingleInstanceLock()) {
       return { ai: status };
     });
     handle('ai:optimize', async (payload) => ai.optimize(payload));
+    handle('ai:generatePrompt', async (payload) => ai.generatePrompt(payload));
+    handle('ai:revisePrompt', async (payload) => ai.revisePrompt(payload));
     handle('ai:balance', async () => ai.fetchBalance());
 
     ipcMain.on('app:set-dirty', (_event, value) => {
@@ -784,6 +1042,19 @@ if (!app.requestSingleInstanceLock()) {
       app.quit();
       return;
     }
+    referenceDir = resolveReferenceDir();
+    try {
+      await fs.promises.mkdir(referenceDir, { recursive: true });
+    } catch (err) {
+      dialog.showErrorBox(
+        APP_NAME,
+        '参考图文件夹初始化失败：' + (err && err.message ? err.message : String(err))
+      );
+      app.quit();
+      return;
+    }
+    await syncReferenceFolder();
+    startReferenceWatcher();
     comfy = new ComfyService({
       dataDir,
       galleryDir,
@@ -827,6 +1098,18 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('will-quit', () => {
+    if (referenceScanTimer) {
+      clearTimeout(referenceScanTimer);
+      referenceScanTimer = null;
+    }
+    if (referenceWatcher) {
+      try {
+        referenceWatcher.close();
+      } catch {
+        /* ignore */
+      }
+      referenceWatcher = null;
+    }
     if (cleanupTimer) {
       clearInterval(cleanupTimer);
       cleanupTimer = null;

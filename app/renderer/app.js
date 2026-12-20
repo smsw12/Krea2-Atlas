@@ -2278,13 +2278,13 @@
   function renderPinnedNotice() {
     if (!el.pinnedNoticeTitle || !el.pinnedNoticeText) return;
     if (state.edition === 'builtin') {
-      el.pinnedNoticeTitle.textContent = '内置版 · 仅提供内置工作流';
+      el.pinnedNoticeTitle.textContent = '内置版 · 内置运行环境与本地工作流';
       el.pinnedNoticeText.textContent =
-        '当前为纯内置版，只能使用软件内置的 Krea2 工作流与内置运行环境，不能连接外部 ComfyUI，也不支持自定义工作流。如需外接 ComfyUI 或使用其他工作流，请下载完整版。';
+        '当前为纯内置版，可使用内置的 Krea2、Qwen文生图、Qwen图像编辑等工作流与内置 ComfyUI 运行环境，也能在 workflows 文件夹中新建或导入受支持节点的工作流；不能连接外部 ComfyUI。如需外接 ComfyUI，请下载完整版。';
     } else {
-      el.pinnedNoticeTitle.textContent = '完整版 · 可连接外部 ComfyUI';
+      el.pinnedNoticeTitle.textContent = '完整版 · 内置工作流与外部 ComfyUI 均支持';
       el.pinnedNoticeText.textContent =
-        '可在生图页点击“外部设置”填写本机或局域网的 ComfyUI 地址（默认 http://127.0.0.1:8188）来使用外部工作流，工作流文件需放在 ComfyUI 的 user/default/workflows 目录中。外部工作流只适配常见基础节点（如 UNETLoader、CLIPLoader、VAELoader、CLIPTextEncode、LoraLoader、EmptyLatentImage、ResolutionSelector、KSampler / KSamplerAdvanced、VAEDecode、SaveImage），包含自定义节点或特殊节点的工作流可能无法生成。';
+        '可使用本地 workflows 文件夹中的工作流（内置 Krea2、Qwen文生图、Qwen图像编辑，也可新建或导入受支持节点的工作流），或在生图页点击“外部设置”填写本机或局域网的 ComfyUI 地址（默认 http://127.0.0.1:8188）来使用外部工作流；外部工作流文件放在 ComfyUI 的 user/default/workflows 目录中。外部工作流适配常见基础节点（如 UNETLoader、CLIPLoader、VAELoader、CLIPTextEncode、TextEncodeQwenImage21、LoraLoader、EmptyLatentImage、ResolutionSelector、KSampler / KSamplerAdvanced、VAEDecode、SaveImage、SaveImageAdvanced），包含自定义节点或特殊节点的工作流可能无法生成。';
     }
   }
 
@@ -2995,6 +2995,18 @@
     window.addEventListener('resize', () => {
       if (state.crop) layoutCrop(false);
     });
+    if (api && typeof api.onWindowStateChanged === 'function') {
+      api.onWindowStateChanged(() => {
+        if (state.lightbox) {
+          state.lightbox.dragging = null;
+          el.lightbox.classList.remove('dragging');
+          updateLightboxView();
+        }
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new Event('resize'));
+        });
+      });
+    }
   }
 
   /* ───────── 生图功能桥接 ───────── */

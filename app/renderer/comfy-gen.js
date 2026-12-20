@@ -47,6 +47,10 @@
   const RATIOS =
     api && Array.isArray(api.ratios) && api.ratios.length ? api.ratios : FALLBACK_RATIOS;
   const EDITION = (api && api.edition) || 'full';
+  const NEW_WORKFLOW_VALUE = '__new_workflow__';
+  const WORKFLOW_UNSUPPORTED_MESSAGE = '工作流含有本软件未包含节点，请使用comfyui桌面端。';
+  const MAX_REF_IMAGE_BYTES = 80 * 1024 * 1024;
+  const IMAGE_FILE_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 
   const EFFORTS = ['Off', 'Low', 'High', 'Max'];
   const EFFORT_CANDIDATES = {
@@ -66,16 +70,44 @@
     genExternalSaveBtn: $('genExternalSaveBtn'),
     genExternalClearBtn: $('genExternalClearBtn'),
     genReconnectBtn: $('genReconnectBtn'),
+    genReconnectLabel: $('genReconnectLabel'),
     genWorkflowRow: $('genWorkflowRow'),
     genWorkflowSelect: $('genWorkflowSelect'),
     genReloadWorkflowsBtn: $('genReloadWorkflowsBtn'),
     genWorkflowWarn: $('genWorkflowWarn'),
     genWorkflowWarnText: $('genWorkflowWarnText'),
+    genRefSegment: $('genRefSegment'),
+    genRefHint: $('genRefHint'),
+    genRefSlots: $('genRefSlots'),
+    genRefFileInput: $('genRefFileInput'),
+    genRefPick0: $('genRefPick0'),
+    genRefPick1: $('genRefPick1'),
+    genRefImg0: $('genRefImg0'),
+    genRefImg1: $('genRefImg1'),
+    genRefEmpty0: $('genRefEmpty0'),
+    genRefEmpty1: $('genRefEmpty1'),
+    genRefRemove0: $('genRefRemove0'),
+    genRefRemove1: $('genRefRemove1'),
+    genRefPickerOverlay: $('genRefPickerOverlay'),
+    genRefPickerPanel: $('genRefPickerPanel'),
+    genRefPickerCloseBtn: $('genRefPickerCloseBtn'),
+    genRefPickerTitle: $('genRefPickerTitle'),
+    genRefPickerHint: $('genRefPickerHint'),
+    genRefPickerCount: $('genRefPickerCount'),
+    genRefPickerFolderBtn: $('genRefPickerFolderBtn'),
+    genRefPickerOtherBtn: $('genRefPickerOtherBtn'),
+    genRefPickerGrid: $('genRefPickerGrid'),
+    genRefPickerSelectedCount: $('genRefPickerSelectedCount'),
+    genRefPickerCancelBtn: $('genRefPickerCancelBtn'),
+    genRefPickerConfirmBtn: $('genRefPickerConfirmBtn'),
+    genVramUsage: $('genVramUsage'),
+    genRamUsage: $('genRamUsage'),
+    genCpuUsage: $('genCpuUsage'),
+    genResourcePill: $('genResourcePill'),
     genPromptWarn: $('genPromptWarn'),
     genPromptWarnText: $('genPromptWarnText'),
     genLoraToggle: $('genLoraToggle'),
     genLoraPanel: $('genLoraPanel'),
-    genLoraIndex: $('genLoraIndex'),
     genLoraCount: $('genLoraCount'),
     genLoraAddBtn: $('genLoraAddBtn'),
     genLoraPrevBtn: $('genLoraPrevBtn'),
@@ -98,7 +130,16 @@
     genAiBalance: $('genAiBalance'),
     genAiTokens: $('genAiTokens'),
     genOptimizeBtn: $('genOptimizeBtn'),
+    genGeneratePromptBtn: $('genGeneratePromptBtn'),
+    genSuggestBtn: $('genSuggestBtn'),
     genImportPromptBtn: $('genImportPromptBtn'),
+    genPromptUndoBtn: $('genPromptUndoBtn'),
+    genSuggestOverlay: $('genSuggestOverlay'),
+    genSuggestCloseBtn: $('genSuggestCloseBtn'),
+    genSuggestInput: $('genSuggestInput'),
+    genSuggestStatus: $('genSuggestStatus'),
+    genSuggestCancelBtn: $('genSuggestCancelBtn'),
+    genSuggestConfirmBtn: $('genSuggestConfirmBtn'),
     genPositiveInput: $('genPositiveInput'),
     genNegativeInput: $('genNegativeInput'),
     genRatioSelect: $('genRatioSelect'),
@@ -135,6 +176,17 @@
     genCasePickCount: $('genCasePickCount'),
     genThumbMenu: $('genThumbMenu'),
     genThumbPromptBtn: $('genThumbPromptBtn'),
+    genWorkflowNameOverlay: $('genWorkflowNameOverlay'),
+    genWorkflowNameTitle: $('genWorkflowNameTitle'),
+    genWorkflowNameText: $('genWorkflowNameText'),
+    genWorkflowNameInput: $('genWorkflowNameInput'),
+    genWorkflowNameError: $('genWorkflowNameError'),
+    genWorkflowNameCancel: $('genWorkflowNameCancel'),
+    genWorkflowNameConfirm: $('genWorkflowNameConfirm'),
+    genWorkflowAlertOverlay: $('genWorkflowAlertOverlay'),
+    genWorkflowAlertTitle: $('genWorkflowAlertTitle'),
+    genWorkflowAlertText: $('genWorkflowAlertText'),
+    genWorkflowAlertOk: $('genWorkflowAlertOk'),
   };
 
   const gen = {
@@ -174,10 +226,22 @@
     aiAdjusting: false,
     modelMenuOpen: false,
     optimizing: false,
+    stopping: false,
+    suggestOpen: false,
+    suggesting: false,
+    promptHistory: [],
+    pendingPromptEdit: null,
     aiBalance: null,
     aiBalanceLoading: false,
     aiBalanceError: '',
     lastTokenUsage: null,
+    refMode: 0,
+    refImages: [null, null],
+    refPicker: null,
+    refPickerSeq: 0,
+    refChangeTimer: 0,
+    resourceTimer: 0,
+    resourceBusy: false,
     lora: {
       open: false,
       listOpen: false,
@@ -189,9 +253,19 @@
       workflowName: '',
       loras: [],
       entries: [],
+      savedEntries: [],
       index: 0,
       canRestore: false,
+      savedCanRestore: false,
     },
+    workflowDialog: {
+      mode: '',
+      fileName: '',
+      content: '',
+      previousId: '',
+    },
+    workflowAlertText: '',
+    lastWorkflowId: '',
   };
 
   function openOverlay(node) {
@@ -230,6 +304,14 @@
 
   function resultUrl(file, thumb) {
     return 'krea-media://result/' + encodeURIComponent(file) + (thumb ? '?thumb=1' : '');
+  }
+
+  function referenceUrl(name) {
+    return 'krea-media://reference/' + encodeURIComponent(name);
+  }
+
+  function referenceThumbUrl(name) {
+    return referenceUrl(name) + '?thumb=1';
   }
 
   function makeItem(result) {
@@ -302,11 +384,607 @@
     return gen.workflows.find((wf) => wf.id === el.genWorkflowSelect.value) || null;
   }
 
+  /* ───────── 参考图与资源占用 ───────── */
+
+  function currentImageInputCount() {
+    const wf = currentWorkflow();
+    if (!wf) return 0;
+    const count = Number(wf.imageInputCount);
+    if (Number.isFinite(count) && count >= 0) return count;
+    return wf.hasImage ? 1 : 0;
+  }
+
+  function refImageLimit() {
+    return Math.max(0, Math.min(2, currentImageInputCount()));
+  }
+
+  function refVisibleSlotLimit() {
+    if (gen.refMode === 1) return 1;
+    if (gen.refMode === 2) return 2;
+    return 0;
+  }
+
+  function refUsableSlotLimit() {
+    if (gen.refMode === 1) return 1;
+    if (gen.refMode === 2) return refImageLimit();
+    return 0;
+  }
+
+  function isRefSlotUsable(index) {
+    if (index < 0 || index >= 2) return false;
+    return index < refUsableSlotLimit();
+  }
+
+  function syncRefAvailability() {
+    const limit = refImageLimit();
+    if (gen.refMode !== 0 && gen.refMode !== 1 && gen.refMode !== 2) gen.refMode = 0;
+    if (gen.refMode === 2 && limit <= 0) gen.refMode = 0;
+    const refBusy = gen.generating || gen.preparing || gen.continuous;
+    if (el.genRefSegment) {
+      for (const btn of el.genRefSegment.querySelectorAll('button[data-ref-count]')) {
+        const n = Number(btn.dataset.refCount) || 0;
+        const unavailable = n === 2 && limit <= 0;
+        const active = n === gen.refMode;
+        btn.disabled = refBusy || unavailable;
+        btn.classList.toggle('is-unavailable', unavailable);
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-disabled', unavailable ? 'true' : 'false');
+        btn.setAttribute('aria-checked', active ? 'true' : 'false');
+        if (n === 2) {
+          btn.title = limit <= 0
+            ? '当前工作流没有图片输入节点，无法使用编辑模式'
+            : '编辑：最多使用 2 张参考图，按工作流图片输入节点依次传入';
+        } else if (n === 1) {
+          btn.title = '开：使用 1 张参考图，点击「一键生成」时由 AI 分析第 1 张';
+        } else {
+          btn.title = '关：不使用参考图';
+        }
+      }
+      el.genRefSegment.classList.remove('is-disabled');
+      el.genRefSegment.title = '';
+    }
+    for (let i = 0; i < 2; i += 1) {
+      const pick = el[`genRefPick${i}`];
+      const remove = el[`genRefRemove${i}`];
+      const usable = isRefSlotUsable(i);
+      if (pick) {
+        pick.disabled = refBusy || !usable;
+        pick.classList.toggle('is-disabled', !usable);
+        if (!usable && gen.refMode === 2) {
+          pick.title = `当前工作流没有第 ${i + 1} 个图片输入节点`;
+        }
+      }
+      if (remove) remove.disabled = refBusy;
+    }
+  }
+
+  function isImageFile(file) {
+    return !!file && ((file.type || '').startsWith('image/') || IMAGE_FILE_RE.test(file.name || ''));
+  }
+
+  function updateRefHint() {
+    if (!el.genRefHint) return;
+    const wf = currentWorkflow();
+    let text = '';
+    if (wf && !wf.error) {
+      const limit = refImageLimit();
+      if (gen.refMode === 1) {
+        text = limit > 0
+          ? '1 张：一键生成分析第 1 张，并传入工作流'
+          : '1 张：仅用于一键生成分析（当前工作流无图片输入节点）';
+      } else if (gen.refMode === 2) {
+        if (limit <= 0) {
+          text = '当前工作流没有图片输入节点';
+        } else if (limit === 1) {
+          text = '工作流只有 1 个图片输入节点，只使用第 1 张';
+        } else {
+          text = '最多 2 张；只导入 1 张时自动跳过第 2 张';
+        }
+      }
+    }
+    el.genRefHint.textContent = text;
+    el.genRefHint.title = text;
+    el.genRefHint.classList.remove('is-warn');
+    if (el.genGeneratePromptBtn) {
+      const hasRefImage = firstReferenceImagePathForAi() !== '';
+      el.genGeneratePromptBtn.title = hasRefImage
+        ? '根据第 1 张参考图生成拆解提示词，并自动参考当前工作流的模型、LoRA 与参数'
+        : '让 AI 根据关键词生成完整提示词；不输入关键词时由 AI 自由创作';
+    }
+  }
+
+  function renderRefUI() {
+    syncRefAvailability();
+    const visibleCount = refVisibleSlotLimit();
+    if (el.genRefSlots) el.genRefSlots.hidden = visibleCount === 0;
+    for (let i = 0; i < 2; i += 1) {
+      const slot = el.genRefSlots && el.genRefSlots.querySelector(`.gen-ref-slot[data-slot="${i}"]`);
+      if (slot) slot.hidden = i >= visibleCount;
+      const img = el[`genRefImg${i}`];
+      const empty = el[`genRefEmpty${i}`];
+      const remove = el[`genRefRemove${i}`];
+      const pick = el[`genRefPick${i}`];
+      const record = gen.refImages[i];
+      const usable = isRefSlotUsable(i);
+      if (slot) slot.classList.toggle('is-disabled', !usable);
+      if (img) {
+        if (record) {
+          if (img.getAttribute('src') !== record.url) img.src = record.url;
+          img.hidden = false;
+        } else {
+          img.hidden = true;
+          img.removeAttribute('src');
+        }
+      }
+      if (empty) empty.hidden = !!record;
+      if (remove) remove.hidden = !record;
+      if (pick) {
+        pick.classList.toggle('has-image', !!record);
+        if (usable) {
+          pick.title = record ? `${record.name}（点击更换）` : `选择参考图 ${i + 1}`;
+          pick.setAttribute('aria-label', record ? `${record.name}（点击更换）` : `选择参考图 ${i + 1}`);
+        } else {
+          pick.title = gen.refMode === 2 ? `当前工作流没有第 ${i + 1} 个图片输入节点` : '';
+          pick.setAttribute('aria-label', pick.title || `参考图 ${i + 1}`);
+        }
+      }
+    }
+    updateRefHint();
+  }
+
+  function clearRefImage(index) {
+    const old = gen.refImages[index];
+    if (old && old.url && String(old.url).startsWith('blob:')) {
+      try { URL.revokeObjectURL(old.url); } catch { /* 释放失败忽略 */ }
+    }
+    gen.refImages[index] = null;
+    renderRefUI();
+    updateButtons();
+  }
+
+  function setRefImage(index, file) {
+    if (!file) return;
+    if (!isRefSlotUsable(index)) {
+      toast('当前工作流没有对应的图片输入节点', 'error');
+      return;
+    }
+    if (!isImageFile(file)) {
+      toast('请选择图片文件', 'error');
+      return;
+    }
+    if (Number(file.size) > MAX_REF_IMAGE_BYTES) {
+      toast('参考图不能超过 80 MB', 'error');
+      return;
+    }
+    const filePath = api && typeof api.getFilePath === 'function' ? api.getFilePath(file) : '';
+    if (!filePath) {
+      toast('无法读取图片文件路径', 'error');
+      return;
+    }
+    const old = gen.refImages[index];
+    if (old && old.url && String(old.url).startsWith('blob:')) {
+      try { URL.revokeObjectURL(old.url); } catch { /* 释放失败忽略 */ }
+    }
+    let url = '';
+    try { url = URL.createObjectURL(file); } catch { url = ''; }
+    gen.refImages[index] = {
+      path: filePath,
+      name: file.name || `参考图 ${index + 1}`,
+      url,
+      size: Number(file.size) || 0,
+      source: 'external',
+      mtimeMs: Number(file.lastModified) || 0,
+    };
+    renderRefUI();
+    updateButtons();
+  }
+
+  function applyReferenceRecord(index, file) {
+    if (!file || !file.path) {
+      toast('读取参考图失败', 'error');
+      return;
+    }
+    if (!isRefSlotUsable(index)) {
+      toast('当前工作流没有对应的图片输入节点', 'error');
+      return;
+    }
+    if (Number(file.size) > MAX_REF_IMAGE_BYTES) {
+      toast('参考图不能超过 80 MB', 'error');
+      return;
+    }
+    const old = gen.refImages[index];
+    if (old && old.url && String(old.url).startsWith('blob:')) {
+      try { URL.revokeObjectURL(old.url); } catch { /* 释放失败忽略 */ }
+    }
+    gen.refImages[index] = {
+      path: file.path,
+      name: file.name,
+      url: referenceUrl(file.name),
+      size: Number(file.size) || 0,
+      source: 'reference',
+      referenceName: file.name,
+      mtimeMs: Number(file.mtimeMs) || 0,
+    };
+    renderRefUI();
+    updateButtons();
+  }
+
+  function referencePickerOpen() {
+    return !!(gen.refPicker && gen.refPicker.open);
+  }
+
+  function renderRefPickerGrid() {
+    const grid = el.genRefPickerGrid;
+    if (!grid) return;
+    const picker = gen.refPicker;
+    grid.replaceChildren();
+    if (!picker || !picker.open) return;
+    const empty = (text) => {
+      const node = document.createElement('div');
+      node.className = 'gallery-empty';
+      node.textContent = text;
+      return node;
+    };
+    if (picker.loading && !picker.loaded) {
+      grid.appendChild(empty('正在读取参考图文件夹…'));
+      return;
+    }
+    if (picker.error) {
+      grid.appendChild(empty(`读取参考图文件夹失败：${picker.error}`));
+      return;
+    }
+    if (!picker.loaded || !picker.files.length) {
+      grid.appendChild(empty('参考图文件夹里还没有图片。把你找的参考图放进去，软件会自动命名为 参考1、参考2…；也可以点击右上角“其他文件夹”。'));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const file of picker.files) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'gallery-photo selecting';
+      btn.dataset.refName = file.name;
+      btn.title = file.name;
+      const selected = picker.selected === file.name;
+      btn.classList.toggle('is-selected', selected);
+      const img = document.createElement('img');
+      img.src = referenceThumbUrl(file.name);
+      img.alt = file.name;
+      img.loading = 'lazy';
+      img.draggable = false;
+      const check = document.createElement('span');
+      check.className = 'gallery-check';
+      check.setAttribute('aria-hidden', 'true');
+      const name = document.createElement('span');
+      name.className = 'gallery-photo-name';
+      name.textContent = file.name;
+      btn.append(img, check, name);
+      btn.addEventListener('click', () => {
+        if (!gen.refPicker || !gen.refPicker.open || gen.refPicker.loading) return;
+        selectRefPickerFile(file.name);
+      });
+      btn.addEventListener('dblclick', () => {
+        if (!gen.refPicker || !gen.refPicker.open || gen.refPicker.loading) return;
+        selectRefPickerFile(file.name);
+        confirmRefPicker();
+      });
+      frag.appendChild(btn);
+    }
+    grid.appendChild(frag);
+  }
+
+  function updateRefPickerUI() {
+    const picker = gen.refPicker;
+    if (!el.genRefPickerOverlay) return;
+    const open = !!(picker && picker.open);
+    const loading = !!(picker && picker.loading);
+    if (el.genRefPickerTitle && picker) {
+      el.genRefPickerTitle.textContent = `选择参考图 ${picker.slot + 1}`;
+    }
+    if (el.genRefPickerHint && picker) {
+      el.genRefPickerHint.textContent = picker.dir
+        ? `参考图文件夹：${picker.dir}（优先从这里挑选；其他位置请点“其他文件夹”）`
+        : '优先从参考图文件夹中挑选；要使用其他位置的图片，请点击“其他文件夹”';
+      el.genRefPickerHint.title = el.genRefPickerHint.textContent;
+    }
+    if (el.genRefPickerCount) {
+      if (!open) el.genRefPickerCount.textContent = '0 张图片';
+      else if (loading && !picker.loaded) el.genRefPickerCount.textContent = '读取中…';
+      else el.genRefPickerCount.textContent = `${picker.files.length} 张图片`;
+    }
+    if (el.genRefPickerSelectedCount) {
+      el.genRefPickerSelectedCount.textContent = picker && picker.selected ? '已选择 1 张' : '已选择 0 张';
+    }
+    if (el.genRefPickerConfirmBtn) {
+      el.genRefPickerConfirmBtn.disabled = !open || loading || !picker || !picker.selected;
+    }
+    for (const btn of [el.genRefPickerFolderBtn, el.genRefPickerOtherBtn]) {
+      if (btn) btn.disabled = open && loading;
+    }
+  }
+
+  function selectRefPickerFile(name) {
+    const picker = gen.refPicker;
+    if (!picker || !picker.open) return;
+    picker.selected = picker.selected === name ? '' : name;
+    if (el.genRefPickerGrid) {
+      for (const tile of el.genRefPickerGrid.querySelectorAll('.gallery-photo')) {
+        tile.classList.toggle('is-selected', tile.dataset.refName === picker.selected);
+      }
+    }
+    updateRefPickerUI();
+  }
+
+  async function loadRefPicker() {
+    const picker = gen.refPicker;
+    if (!picker || !picker.open) return;
+    const seq = picker.seq;
+    picker.loading = true;
+    picker.error = '';
+    updateRefPickerUI();
+    let res = null;
+    let failure = '';
+    try {
+      res = await api.referenceList();
+    } catch (err) {
+      failure = errorText(err, '读取参考图文件夹失败');
+    }
+    if (!gen.refPicker || !gen.refPicker.open || gen.refPicker.seq !== seq) return;
+    const current = gen.refPicker;
+    current.loading = false;
+    current.loaded = true;
+    if (!res || !res.ok) {
+      current.error = (res && res.error) || failure || '读取参考图文件夹失败';
+      renderRefPickerGrid();
+      updateRefPickerUI();
+      return;
+    }
+    current.dir = res.dir || '';
+    current.files = Array.isArray(res.files) ? res.files : [];
+    if (current.selected && !current.files.some((file) => file.name === current.selected)) {
+      current.selected = '';
+    }
+    renderRefPickerGrid();
+    updateRefPickerUI();
+  }
+
+  async function openRefPicker(index) {
+    if (gen.generating || gen.preparing || gen.continuous) return;
+    if (!isRefSlotUsable(index)) return;
+    if (!el.genRefPickerOverlay) {
+      if (!el.genRefFileInput) return;
+      el.genRefFileInput.dataset.slot = String(index);
+      el.genRefFileInput.value = '';
+      el.genRefFileInput.click();
+      return;
+    }
+    const existing = gen.refImages[index];
+    gen.refPickerSeq += 1;
+    gen.refPicker = {
+      open: true,
+      seq: gen.refPickerSeq,
+      slot: index,
+      loading: true,
+      loaded: false,
+      error: '',
+      dir: '',
+      files: [],
+      selected: existing && existing.source === 'reference' ? existing.referenceName || existing.name : '',
+    };
+    if (el.genRefPickerGrid) el.genRefPickerGrid.replaceChildren();
+    openOverlay(el.genRefPickerOverlay);
+    renderRefPickerGrid();
+    updateRefPickerUI();
+    await loadRefPicker();
+  }
+
+  function closeRefPicker(force) {
+    if (!el.genRefPickerOverlay) return;
+    void force;
+    gen.refPickerSeq += 1;
+    if (gen.refPicker) {
+      gen.refPicker.open = false;
+      gen.refPicker.loading = false;
+    }
+    closeOverlay(el.genRefPickerOverlay);
+    updateRefPickerUI();
+  }
+
+  function confirmRefPicker() {
+    const picker = gen.refPicker;
+    if (!picker || !picker.open || picker.loading || !picker.selected) return;
+    const file = picker.files.find((item) => item.name === picker.selected);
+    if (!file) {
+      toast('参考图已不在文件夹中，请刷新后重试', 'error');
+      return;
+    }
+    const slot = picker.slot;
+    closeRefPicker(true);
+    applyReferenceRecord(slot, file);
+  }
+
+  function pickRefOtherFolder() {
+    const picker = gen.refPicker;
+    if (!picker || !picker.open || picker.loading) return;
+    const slot = picker.slot;
+    closeRefPicker(true);
+    if (!el.genRefFileInput) return;
+    el.genRefFileInput.dataset.slot = String(slot);
+    el.genRefFileInput.value = '';
+    el.genRefFileInput.click();
+  }
+
+  async function openReferenceFolder() {
+    if (!api || typeof api.openReferenceFolder !== 'function') return;
+    try {
+      const res = await api.openReferenceFolder();
+      if (res && res.ok === false) toast(res.error || '打开参考图文件夹失败', 'error');
+    } catch (err) {
+      toast(errorText(err, '打开参考图文件夹失败'), 'error');
+    }
+  }
+
+  async function refreshReferenceState() {
+    if (!api || typeof api.referenceList !== 'function') return;
+    let res = null;
+    try {
+      res = await api.referenceList();
+    } catch {
+      return;
+    }
+    if (!res || !res.ok) return;
+    const files = Array.isArray(res.files) ? res.files : [];
+    let changed = false;
+    let lost = false;
+    for (let i = 0; i < 2; i += 1) {
+      const rec = gen.refImages[i];
+      if (!rec || rec.source !== 'reference') continue;
+      const sameName = rec.referenceName || rec.name;
+      const match =
+        files.find(
+          (f) =>
+            f.name === sameName &&
+            Number(f.size) === Number(rec.size) &&
+            Math.abs(Number(f.mtimeMs) - Number(rec.mtimeMs)) < 5
+        ) ||
+        files.find(
+          (f) =>
+            Number(f.size) === Number(rec.size) &&
+            Math.abs(Number(f.mtimeMs) - Number(rec.mtimeMs)) < 5
+        );
+      if (!match) {
+        gen.refImages[i] = null;
+        changed = true;
+        lost = true;
+        continue;
+      }
+      if (match.name !== rec.referenceName || match.path !== rec.path || match.name !== rec.name) {
+        rec.path = match.path;
+        rec.name = match.name;
+        rec.referenceName = match.name;
+        rec.url = referenceUrl(match.name);
+        rec.size = Number(match.size) || rec.size;
+        rec.mtimeMs = Number(match.mtimeMs) || rec.mtimeMs;
+        changed = true;
+      }
+    }
+    if (changed) {
+      renderRefUI();
+      updateButtons();
+      if (lost) toast('参考图文件夹中的图片已变化，请重新选择参考图', 'warn');
+    }
+    const picker = gen.refPicker;
+    if (picker && picker.open) {
+      picker.dir = res.dir || picker.dir;
+      picker.files = files;
+      picker.loaded = true;
+      picker.loading = false;
+      picker.error = '';
+      if (picker.selected && !files.some((file) => file.name === picker.selected)) picker.selected = '';
+      renderRefPickerGrid();
+      updateRefPickerUI();
+    }
+  }
+
+  function handleReferenceFolderChanged() {
+    if (gen.refChangeTimer) return;
+    gen.refChangeTimer = setTimeout(() => {
+      gen.refChangeTimer = 0;
+      void refreshReferenceState();
+    }, 120);
+  }
+
+  function setRefMode(count) {
+    if (gen.generating || gen.preparing || gen.continuous) return;
+    const raw = Number(count) || 0;
+    if (raw === 2 && refImageLimit() <= 0) return;
+    const next = raw === 0 ? 0 : raw === 1 ? 1 : 2;
+    if (gen.refMode === next) return;
+    gen.refMode = next;
+    renderRefUI();
+    updateButtons();
+  }
+
+  function referenceImagePathsForGenerate() {
+    const count = refUsableSlotLimit();
+    if (count <= 0) return [];
+    return gen.refImages
+      .slice(0, count)
+      .map((record) => (record && record.path ? record.path : ''))
+      .filter(Boolean);
+  }
+
+  function firstReferenceImagePathForAi() {
+    const count = refUsableSlotLimit();
+    if (count <= 0) return '';
+    for (let i = 0; i < count; i += 1) {
+      const record = gen.refImages[i];
+      if (record && record.path) return record.path;
+    }
+    return '';
+  }
+
+  function firstReferenceImagePathsForAi() {
+    const path = firstReferenceImagePathForAi();
+    return path ? [path] : [];
+  }
+
+  function stopResourcePolling() {
+    if (gen.resourceTimer) {
+      clearInterval(gen.resourceTimer);
+      gen.resourceTimer = 0;
+    }
+  }
+
+  function setResourceText(node, value) {
+    if (node) node.textContent = Number.isFinite(Number(value)) ? `${Math.round(Number(value))}%` : '—';
+  }
+
+  function gbText(bytes) {
+    const value = Number(bytes);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    return `${(value / 1024 / 1024 / 1024).toFixed(1)} GB`;
+  }
+
+  async function refreshSystemUsage() {
+    if (!api || typeof api.systemUsage !== 'function' || gen.resourceBusy) return;
+    gen.resourceBusy = true;
+    try {
+      const res = await api.systemUsage();
+      if (!res || !res.ok) return;
+      setResourceText(el.genVramUsage, res.gpuPercent);
+      setResourceText(el.genRamUsage, res.memoryPercent);
+      setResourceText(el.genCpuUsage, res.cpuPercent);
+      if (el.genResourcePill) {
+        const vram = res.gpuPercent == null
+          ? '显存 不可用'
+          : `显存 ${Math.round(Number(res.gpuPercent))}% ${gbText(res.gpuUsedBytes)}${res.gpuTotalBytes ? ' / ' + gbText(res.gpuTotalBytes) : ''}`.replace(/\s+/g, ' ').trim();
+        const ram = `内存 ${res.memoryPercent == null ? '—' : Math.round(Number(res.memoryPercent)) + '%'} ${gbText(res.memoryUsedBytes)} / ${gbText(res.memoryTotalBytes)}`.replace(/\s+/g, ' ').trim();
+        const cpu = `CPU ${res.cpuPercent == null ? '—' : Math.round(Number(res.cpuPercent)) + '%'}`;
+        el.genResourcePill.title = `${vram} · ${ram} · ${cpu}`;
+      }
+    } catch {
+      /* 占用显示失败不影响生图 */
+    } finally {
+      gen.resourceBusy = false;
+    }
+  }
+
+  function startResourcePolling() {
+    stopResourcePolling();
+    void refreshSystemUsage();
+    gen.resourceTimer = setInterval(() => { void refreshSystemUsage(); }, 2500);
+  }
+
   function updateWorkflowWarning() {
     if (!el.genWorkflowWarn) return;
     const wf = currentWorkflow();
     const count = wf ? Number(wf.unetCount) || 0 : 0;
-    if (count > 1) {
+    if (wf && wf.error) {
+      if (el.genWorkflowWarnText) {
+        el.genWorkflowWarnText.textContent = wf.error;
+      }
+      el.genWorkflowWarn.hidden = false;
+    } else if (count > 1) {
       if (el.genWorkflowWarnText) {
         el.genWorkflowWarnText.textContent =
           `检测到工作流包含 ${count} 个 UNet 加载器，请只保留 1 个，` +
@@ -331,17 +1009,108 @@
         }
         el.genPromptWarn.hidden = false;
       } else {
-        if (el.genPromptWarnText) el.genPromptWarnText.textContent = '';
-        el.genPromptWarn.hidden = true;
+      if (el.genPromptWarnText) el.genPromptWarnText.textContent = '';
+      el.genPromptWarn.hidden = true;
       }
+    }
+    renderRefUI();
+  }
+
+  function currentPromptSnapshot() {
+    return {
+      positive: el.genPositiveInput ? el.genPositiveInput.value : '',
+      negative: el.genNegativeInput ? el.genNegativeInput.value : '',
+    };
+  }
+
+  function updatePromptUndoButton() {
+    if (!el.genPromptUndoBtn) return;
+    el.genPromptUndoBtn.disabled =
+      (gen.promptHistory.length === 0 && !hasPendingPromptChange()) ||
+      gen.optimizing ||
+      gen.suggesting;
+  }
+
+  function hasPendingPromptChange() {
+    if (!gen.pendingPromptEdit) return false;
+    const current = currentPromptSnapshot();
+    return (
+      current.positive !== gen.pendingPromptEdit.positive ||
+      current.negative !== gen.pendingPromptEdit.negative
+    );
+  }
+
+  function beginPromptEdit() {
+    if (!gen.pendingPromptEdit) gen.pendingPromptEdit = currentPromptSnapshot();
+    updatePromptUndoButton();
+  }
+
+  function commitPromptEdit() {
+    const pending = gen.pendingPromptEdit;
+    gen.pendingPromptEdit = null;
+    if (!pending) {
+      updatePromptUndoButton();
+      return;
+    }
+    const current = currentPromptSnapshot();
+    if (pending.positive !== current.positive || pending.negative !== current.negative) {
+      pushPromptHistory(pending);
+    } else {
+      updatePromptUndoButton();
     }
   }
 
-  function applyPromptFields(prompt, negativePrompt) {
-    if (typeof prompt === 'string' && prompt.trim() !== '') el.genPositiveInput.value = prompt;
-    if (typeof negativePrompt === 'string' && negativePrompt.trim() !== '') {
-      el.genNegativeInput.value = negativePrompt;
+  function pushPromptHistory(snapshot) {
+    const snap = snapshot && typeof snapshot === 'object' ? snapshot : currentPromptSnapshot();
+    const last = gen.promptHistory[gen.promptHistory.length - 1];
+    if (!last || last.positive !== snap.positive || last.negative !== snap.negative) {
+      gen.promptHistory.push({ positive: snap.positive, negative: snap.negative });
+      if (gen.promptHistory.length > 30) gen.promptHistory.shift();
     }
+    updatePromptUndoButton();
+  }
+
+  function applyPromptFields(prompt, negativePrompt) {
+    const before = currentPromptSnapshot();
+    let changed = false;
+    if (typeof prompt === 'string' && prompt.trim() !== '' && el.genPositiveInput.value !== prompt) {
+      el.genPositiveInput.value = prompt;
+      changed = true;
+    }
+    if (
+      typeof negativePrompt === 'string' &&
+      negativePrompt.trim() !== '' &&
+      el.genNegativeInput.value !== negativePrompt
+    ) {
+      el.genNegativeInput.value = negativePrompt;
+      changed = true;
+    }
+    if (changed) pushPromptHistory(before);
+  }
+
+  function undoPromptChange() {
+    if (gen.optimizing || gen.suggesting) return;
+    if (gen.pendingPromptEdit) {
+      const pending = gen.pendingPromptEdit;
+      gen.pendingPromptEdit = null;
+      const current = currentPromptSnapshot();
+      if (pending.positive !== current.positive || pending.negative !== current.negative) {
+        el.genPositiveInput.value = pending.positive;
+        el.genNegativeInput.value = pending.negative;
+        updatePromptUndoButton();
+        setStatus('已撤回上一步提示词修改', 'success');
+        toast('已撤回上一步提示词修改');
+        return;
+      }
+      updatePromptUndoButton();
+    }
+    if (!gen.promptHistory.length) return;
+    const snap = gen.promptHistory.pop();
+    el.genPositiveInput.value = snap.positive;
+    el.genNegativeInput.value = snap.negative;
+    updatePromptUndoButton();
+    setStatus('已撤回上一步提示词修改', 'success');
+    toast('已撤回上一步提示词修改');
   }
 
   /* ───────── LoRA 设置 ───────── */
@@ -442,7 +1211,6 @@
     if (L.index < 0) L.index = 0;
     const entry = currentLoraEntry();
     const busy = L.loading || L.saving;
-    if (el.genLoraIndex) el.genLoraIndex.textContent = count ? `第${L.index + 1}条` : '第0条';
     if (el.genLoraCount) el.genLoraCount.textContent = count ? `${L.index + 1} / ${count}` : '0 / 0';
     if (el.genLoraPrevBtn) el.genLoraPrevBtn.disabled = busy || !entry || L.index <= 0;
     if (el.genLoraNextBtn) el.genLoraNextBtn.disabled = busy || !entry || L.index >= count - 1;
@@ -489,8 +1257,7 @@
     L.loading = true;
     renderLoraUI();
     try {
-      const workflowId =
-        (gen.mode === 'external' ? el.genWorkflowSelect.value : '') || '';
+      const workflowId = el.genWorkflowSelect.value || '';
       const res = await api.comfyLora({ workflowId });
       if (seq !== L.loadSeq) return;
       if (!res || res.ok === false) throw new Error((res && res.error) || '读取 LoRA 设置失败');
@@ -499,8 +1266,10 @@
       L.workflowName = res.workflowName || '';
       L.loras = Array.isArray(res.loras) ? res.loras.filter((n) => typeof n === 'string') : [];
       L.entries = Array.isArray(res.entries) ? res.entries.map(cloneLoraEntry) : [];
+      L.savedEntries = L.entries.map(cloneLoraEntry);
       L.index = 0;
       L.canRestore = res.canRestore === true;
+      L.savedCanRestore = L.canRestore;
       L.loading = false;
       renderLoraUI();
     } catch (err) {
@@ -509,6 +1278,7 @@
       L.entries = [];
       L.loras = [];
       L.canRestore = false;
+      L.savedCanRestore = false;
       L.index = 0;
       const msg = errorText(err, '读取 LoRA 设置失败');
       toast(msg, 'error');
@@ -519,12 +1289,15 @@
 
   function toggleLoraPanel() {
     const L = gen.lora;
-    if (L.loading) return;
+    if (L.loading || L.saving) return;
     L.open = !L.open;
     L.listOpen = false;
     if (!L.open) {
       L.loadSeq += 1;
       L.loading = false;
+      L.entries = L.savedEntries.map(cloneLoraEntry);
+      L.canRestore = L.savedCanRestore;
+      L.index = 0;
       renderLoraUI();
       return;
     }
@@ -601,14 +1374,18 @@
     renderLoraUI();
     try {
       const res = await api.comfyLoraSave({
-        workflowId: (L.mode === 'external' ? el.genWorkflowSelect.value : '') || '',
+        workflowId: el.genWorkflowSelect.value || '',
         entries,
       });
       if (!res || res.ok === false) throw new Error((res && res.error) || '保存 LoRA 设置失败');
       L.entries = Array.isArray(res.entries) ? res.entries.map(cloneLoraEntry) : entries.map(cloneLoraEntry);
+      L.savedEntries = L.entries.map(cloneLoraEntry);
       L.index = 0;
       L.canRestore = true;
+      L.savedCanRestore = true;
       L.saving = false;
+      L.open = false;
+      L.listOpen = false;
       renderLoraUI();
       toast('LoRA 设置已保存', 'success');
     } catch (err) {
@@ -635,12 +1412,14 @@
     renderLoraUI();
     try {
       const res = await api.comfyLoraReset({
-        workflowId: (L.mode === 'external' ? el.genWorkflowSelect.value : '') || '',
+        workflowId: el.genWorkflowSelect.value || '',
       });
       if (!res || res.ok === false) throw new Error((res && res.error) || '恢复默认 LoRA 设置失败');
       L.entries = Array.isArray(res.entries) ? res.entries.map(cloneLoraEntry) : [];
+      L.savedEntries = L.entries.map(cloneLoraEntry);
       L.index = 0;
       L.canRestore = res.canRestore === true;
+      L.savedCanRestore = L.canRestore;
       L.saving = false;
       L.listOpen = false;
       renderLoraUI();
@@ -654,7 +1433,299 @@
     }
   }
 
-  function fillSizes(ratioId, preferredKey) {
+  /* ───────── 工作流文件夹 / 新建与拖入 ───────── */
+
+  function showWorkflowNameError(message) {
+    if (!el.genWorkflowNameError) return;
+    el.genWorkflowNameError.textContent = message || '';
+    el.genWorkflowNameError.hidden = !message;
+  }
+
+  function showWorkflowAlert(message, title = '提示') {
+    if (!el.genWorkflowAlertOverlay) {
+      toast(message, 'error');
+      return;
+    }
+    if (el.genWorkflowAlertTitle) el.genWorkflowAlertTitle.textContent = title;
+    if (el.genWorkflowAlertText) el.genWorkflowAlertText.textContent = message;
+    openOverlay(el.genWorkflowAlertOverlay);
+    if (el.genWorkflowAlertOk) el.genWorkflowAlertOk.focus();
+  }
+
+  function closeWorkflowAlert() {
+    if (el.genWorkflowAlertOverlay) closeOverlay(el.genWorkflowAlertOverlay);
+  }
+
+  function openWorkflowNameDialog(dialog) {
+    const d = gen.workflowDialog;
+    d.mode = dialog.mode || '';
+    d.fileName = dialog.fileName || '';
+    d.content = dialog.content || '';
+    d.previousId = dialog.previousId || '';
+    if (el.genWorkflowNameTitle) {
+      el.genWorkflowNameTitle.textContent = d.mode === 'create' ? '新建工作流' : '导入工作流';
+    }
+    if (el.genWorkflowNameText) {
+      el.genWorkflowNameText.textContent =
+        d.mode === 'create'
+          ? '输入新建工作流文件夹的名称。'
+          : `要导入的工作流文件：${d.fileName}。输入新建工作流文件夹的名称。`;
+    }
+    if (el.genWorkflowNameInput) el.genWorkflowNameInput.value = '';
+    showWorkflowNameError('');
+    if (el.genWorkflowNameConfirm) el.genWorkflowNameConfirm.disabled = false;
+    openOverlay(el.genWorkflowNameOverlay);
+    setTimeout(() => {
+      if (el.genWorkflowNameInput) {
+        el.genWorkflowNameInput.focus();
+        el.genWorkflowNameInput.select();
+      }
+    }, 0);
+  }
+
+  function closeWorkflowNameDialog(cancelled = false) {
+    if (!el.genWorkflowNameOverlay) return;
+    closeOverlay(el.genWorkflowNameOverlay);
+    const d = gen.workflowDialog;
+    if (
+      cancelled &&
+      d.mode === 'create' &&
+      d.previousId &&
+      el.genWorkflowSelect &&
+      [...el.genWorkflowSelect.options].some((opt) => opt.value === d.previousId)
+    ) {
+      el.genWorkflowSelect.value = d.previousId;
+    }
+    d.mode = '';
+    d.fileName = '';
+    d.content = '';
+    d.previousId = '';
+    showWorkflowNameError('');
+  }
+
+  async function submitWorkflowNameDialog() {
+    const d = gen.workflowDialog;
+    if (!d.mode) return;
+    const name = el.genWorkflowNameInput ? el.genWorkflowNameInput.value.trim() : '';
+    if (!name) {
+      showWorkflowNameError('请输入工作流名称');
+      return;
+    }
+    if (el.genWorkflowNameConfirm) el.genWorkflowNameConfirm.disabled = true;
+    try {
+      const res =
+        d.mode === 'create'
+          ? await api.comfyWorkflowCreate({ name })
+          : await api.comfyWorkflowImport({
+              name,
+              fileName: d.fileName,
+              content: d.content,
+            });
+      if (!res || res.ok === false) {
+        throw new Error(
+          (res && res.error) ||
+            (d.mode === 'create' ? '新建工作流失败' : '导入工作流失败')
+        );
+      }
+      const mode = d.mode;
+      const label = name;
+      const id = res.id || '';
+      closeWorkflowNameDialog(false);
+      toast(mode === 'create' ? `已新建工作流：${label}` : `已导入工作流：${label}`, 'success');
+      try {
+        await loadWorkflows({ resetChoices: false, selectId: id });
+        updateWorkflowWarning();
+        if (gen.lora.open) void loadLoraState();
+      } catch (err) {
+        toast(errorText(err, '刷新工作流列表失败'), 'error');
+      }
+      setStatus(
+        mode === 'create'
+          ? '工作流已新建，可在该文件夹中放入工作流文件'
+          : '工作流已导入',
+        'success'
+      );
+    } catch (err) {
+      if (el.genWorkflowNameConfirm) el.genWorkflowNameConfirm.disabled = false;
+      showWorkflowNameError(
+        errorText(err, d.mode === 'create' ? '新建工作流失败' : '导入工作流失败')
+      );
+    }
+  }
+
+  function handleWorkflowSelectChange() {
+    const value = el.genWorkflowSelect.value;
+    if (value === NEW_WORKFLOW_VALUE) {
+      const prev =
+        gen.lastWorkflowId || (gen.workflows[0] && gen.workflows[0].id) || '';
+      if (
+        prev &&
+        [...el.genWorkflowSelect.options].some((opt) => opt.value === prev)
+      ) {
+        el.genWorkflowSelect.value = prev;
+      }
+      openWorkflowNameDialog({ mode: 'create', previousId: prev });
+      return;
+    }
+    gen.lastWorkflowId = value;
+    updateWorkflowWarning();
+    if (gen.lora.open) {
+      gen.lora.listOpen = false;
+      void loadLoraState();
+    }
+  }
+
+  function entryFile(entry) {
+    return new Promise((resolve, reject) => entry.file(resolve, reject));
+  }
+
+  function readAllDirEntries(reader) {
+    return new Promise((resolve, reject) => {
+      const out = [];
+      const read = () => {
+        reader.readEntries(
+          (batch) => {
+            if (!batch.length) {
+              resolve(out);
+              return;
+            }
+            out.push(...batch);
+            read();
+          },
+          reject
+        );
+      };
+      read();
+    });
+  }
+
+  async function collectEntryJson(entry, depth) {
+    if (!entry) return [];
+    if (entry.isFile) {
+      if (!/\.json$/i.test(entry.name)) return [];
+      const file = await entryFile(entry);
+      return [{ fileName: entry.name, content: await file.text() }];
+    }
+    if (!entry.isDirectory || depth > 4) return [];
+    const skip = new Set([
+      'loras',
+      'diffusion_models',
+      'text_encoders',
+      'vae',
+      '.git',
+      'comfyui',
+      'models',
+      '__pycache__',
+    ]);
+    if (skip.has(String(entry.name || '').toLowerCase())) return [];
+    const children = await readAllDirEntries(entry.createReader());
+    const workflowDir = children.find(
+      (child) => child.isDirectory && child.name.toLowerCase() === 'workflow'
+    );
+    if (workflowDir) {
+      const wfChildren = await readAllDirEntries(workflowDir.createReader());
+      const found = [];
+      for (const child of wfChildren) {
+        if (!child.isFile || !/\.json$/i.test(child.name)) continue;
+        const file = await entryFile(child);
+        found.push({ fileName: child.name, content: await file.text() });
+      }
+      if (found.length) return found;
+    }
+    let found = [];
+    for (const child of children) {
+      if (child.isFile && /\.json$/i.test(child.name)) {
+        const file = await entryFile(child);
+        found.push({ fileName: child.name, content: await file.text() });
+      } else if (child.isDirectory) {
+        found = found.concat(await collectEntryJson(child, depth + 1));
+      }
+    }
+    return found;
+  }
+
+  async function collectDropWorkflowJson(dataTransfer) {
+    const items = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
+    const entries = [];
+    for (const item of items) {
+      if (item.kind && item.kind !== 'file') continue;
+      const entry =
+        typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+      if (entry) entries.push(entry);
+    }
+    const out = [];
+    if (entries.length) {
+      for (const entry of entries) {
+        out.push(...(await collectEntryJson(entry, 0)));
+      }
+      return out;
+    }
+    const files = dataTransfer && dataTransfer.files ? Array.from(dataTransfer.files) : [];
+    for (const file of files) {
+      if (/\.json$/i.test(file.name)) {
+        out.push({ fileName: file.name, content: await file.text() });
+      }
+    }
+    return out;
+  }
+
+  async function handleWorkflowDrop(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (el.genOverlay) el.genOverlay.classList.remove('is-drop-target');
+    if (!gen.open) return;
+    if (gen.mode !== 'builtin') {
+      toast('外部模式请使用外部 ComfyUI 管理工作流', 'error');
+      return;
+    }
+    try {
+      setStatus('正在检查工作流文件…');
+      const files = await collectDropWorkflowJson(e.dataTransfer);
+      if (!files.length) {
+        setStatus('');
+        showWorkflowAlert('请拖入工作流文件（.json）或包含工作流文件的文件夹。');
+        return;
+      }
+      if (files.length > 1) {
+        setStatus('');
+        showWorkflowAlert('拖入的文件夹里有多个工作流文件，请只保留一个');
+        return;
+      }
+      const file = files[0];
+      const res = await api.comfyWorkflowCheck({ content: file.content });
+      if (!res || res.ok === false) {
+        throw new Error((res && res.error) || '检测工作流失败');
+      }
+      if (!res.valid) {
+        const msg = res.error || '工作流文件不是有效的 ComfyUI 工作流';
+        setStatus('');
+        showWorkflowAlert(/未包含节点/.test(msg) ? WORKFLOW_UNSUPPORTED_MESSAGE : msg);
+        return;
+      }
+      if (Array.isArray(res.unknownNodes) && res.unknownNodes.length) {
+        setStatus('');
+        showWorkflowAlert(WORKFLOW_UNSUPPORTED_MESSAGE);
+        return;
+      }
+      setStatus('');
+      openWorkflowNameDialog({ mode: 'import', fileName: file.fileName, content: file.content });
+    } catch (err) {
+      const msg = errorText(err, '读取工作流失败');
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+    }
+  }
+
+  function resolutionTierForKey(sizeKey) {
+    if (!sizeKey) return '';
+    for (const ratio of gen.ratios) {
+      const size = (ratio.sizes || []).find((item) => item.key === sizeKey);
+      if (size && size.tier) return size.tier;
+    }
+    return '';
+  }
+
+  function fillSizes(ratioId, preferredKey, fallbackKey) {
     const ratio = gen.ratios.find((r) => r.id === ratioId) || gen.ratios[0];
     el.genSizeSelect.replaceChildren();
     const sizes = (ratio && ratio.sizes) || [];
@@ -665,8 +1736,19 @@
       el.genSizeSelect.appendChild(opt);
     }
     const keys = sizes.map((s) => s.key);
-    const pick =
-      preferredKey && keys.includes(preferredKey) ? preferredKey : keys[keys.length - 1] || '';
+    let pick = '';
+    if (preferredKey && keys.includes(preferredKey)) {
+      pick = preferredKey;
+    } else {
+      const tier = resolutionTierForKey(preferredKey || fallbackKey);
+      const matched = tier ? sizes.find((size) => size.tier === tier) : null;
+      if (matched) {
+        pick = matched.key;
+      } else {
+        const fallbackSize = sizes.find((size) => size.tier === '1080P') || sizes[0];
+        pick = fallbackSize ? fallbackSize.key : '';
+      }
+    }
     el.genSizeSelect.value = pick;
   }
 
@@ -702,6 +1784,12 @@
       opt.textContent = wf.name || wf.id;
       el.genWorkflowSelect.appendChild(opt);
     }
+    if (gen.mode === 'builtin') {
+      const opt = document.createElement('option');
+      opt.value = NEW_WORKFLOW_VALUE;
+      opt.textContent = '新建工作流';
+      el.genWorkflowSelect.appendChild(opt);
+    }
     const ids = workflows.map((w) => w.id);
     const pick =
       !resetChoices && ids.includes(prev)
@@ -710,6 +1798,7 @@
           ? defaultId
           : ids[0] || '';
     el.genWorkflowSelect.value = pick;
+    if (pick) gen.lastWorkflowId = pick;
   }
 
   function aiStatusFromResult(res) {
@@ -800,7 +1889,7 @@
           ? '未选择模型'
           : '选择模型';
     el.genModelBtn.title = conf
-      ? '选择用于优化提示词的 AI 模型'
+      ? '选择用于优化和生成提示词的 AI 模型'
       : '请先在 设置 → 供应商 中添加供应商并保存 API Key';
     el.genModelBtn.disabled = gen.optimizing || gen.aiLoading;
     const buttons = el.genEffortBar ? el.genEffortBar.querySelectorAll('button[data-effort]') : [];
@@ -811,7 +1900,11 @@
       btn.setAttribute('aria-checked', s && s.effort === effort ? 'true' : 'false');
     }
     positionEffortIndicator(s && s.effort);
-    if (el.genOptimizeBtn) el.genOptimizeBtn.disabled = gen.optimizing;
+    const aiBusy = gen.optimizing || gen.suggesting;
+    if (el.genOptimizeBtn) el.genOptimizeBtn.disabled = aiBusy;
+    if (el.genGeneratePromptBtn) el.genGeneratePromptBtn.disabled = aiBusy;
+    if (el.genSuggestBtn) el.genSuggestBtn.disabled = aiBusy;
+    updatePromptUndoButton();
     updateAiMeta();
   }
 
@@ -863,12 +1956,26 @@
         const parts = [`输入 ${u.promptTokens}`, `输出 ${u.completionTokens}`];
         if (u.reasoningTokens) parts.push(`其中思考 ${u.reasoningTokens}`);
         if (u.promptCacheHitTokens) parts.push(`缓存命中 ${u.promptCacheHitTokens}`);
-        el.genAiTokens.title = '本次一键优化 Token 消耗：' + parts.join(' · ');
+        el.genAiTokens.title = '本次 AI 处理提示词 Token 消耗：' + parts.join(' · ');
       } else {
         el.genAiTokens.textContent = '本次 — tokens';
-        el.genAiTokens.title = '点击“一键优化”后显示本次消耗的 Token 数量';
+        el.genAiTokens.title = '点击“一键优化”或“一键生成”后显示本次消耗的 Token 数量';
       }
     }
+  }
+
+  function recordTokenUsage(usage) {
+    gen.lastTokenUsage =
+      usage && typeof usage === 'object'
+        ? {
+            promptTokens: Number(usage.promptTokens) || 0,
+            completionTokens: Number(usage.completionTokens) || 0,
+            totalTokens: Number(usage.totalTokens) || 0,
+            promptCacheHitTokens: Number(usage.promptCacheHitTokens) || 0,
+            promptCacheMissTokens: Number(usage.promptCacheMissTokens) || 0,
+            reasoningTokens: Number(usage.reasoningTokens) || 0,
+          }
+        : null;
   }
 
   async function refreshAiBalance() {
@@ -1081,19 +2188,13 @@
       if (!res || !res.ok) throw new Error((res && res.error) || '优化提示词失败');
       const outPositive = String(res.positive || '').trim();
       const outNegative = String(res.negative || '').trim();
-      if (outPositive) el.genPositiveInput.value = outPositive;
-      if (negative && outNegative) el.genNegativeInput.value = outNegative;
-      gen.lastTokenUsage =
-        res.usage && typeof res.usage === 'object'
-          ? {
-              promptTokens: Number(res.usage.promptTokens) || 0,
-              completionTokens: Number(res.usage.completionTokens) || 0,
-              totalTokens: Number(res.usage.totalTokens) || 0,
-              promptCacheHitTokens: Number(res.usage.promptCacheHitTokens) || 0,
-              promptCacheMissTokens: Number(res.usage.promptCacheMissTokens) || 0,
-              reasoningTokens: Number(res.usage.reasoningTokens) || 0,
-            }
-          : null;
+      if (outPositive || (negative && outNegative)) {
+        const before = currentPromptSnapshot();
+        if (outPositive) el.genPositiveInput.value = outPositive;
+        if (negative && outNegative) el.genNegativeInput.value = outNegative;
+        pushPromptHistory(before);
+      }
+      recordTokenUsage(res.usage);
       const model = selectedAiModel();
       const usedProvider = res.providerName || providerName;
       const label = [usedProvider, model ? model.name || model.id : '', res.effort || s.effort]
@@ -1114,6 +2215,254 @@
       gen.optimizing = false;
       updateButtons();
       updateAiControls();
+    }
+  }
+
+  async function collectWorkflowContextForAi() {
+    const wf = currentWorkflow();
+    if (!wf) return null;
+    const source = wf.modelContext && typeof wf.modelContext === 'object' ? wf.modelContext : {};
+    const ctx = {
+      name: wf.name || '',
+      diffusionModels: Array.isArray(source.diffusionModels) ? source.diffusionModels.slice() : [],
+      textEncoders: Array.isArray(source.textEncoders) ? source.textEncoders.slice() : [],
+      vaes: Array.isArray(source.vaes) ? source.vaes.slice() : [],
+      loras: Array.isArray(source.loras) ? source.loras.map((item) => ({ ...item })) : [],
+    };
+    if (!wf.error && api && typeof api.comfyLora === 'function') {
+      try {
+        const res = await api.comfyLora({ workflowId: wf.id });
+        if (res && Array.isArray(res.entries)) {
+          ctx.loras = res.entries
+            .filter((item) => item && item.lora)
+            .map((item) => ({
+              lora: String(item.lora),
+              model: Number(item.model),
+              clip: Number(item.clip),
+            }));
+        }
+      } catch {
+        /* 使用工作流文件里的 LoRA 信息作为回退 */
+      }
+    }
+    return ctx;
+  }
+
+  async function generatePromptNow() {
+    if (gen.optimizing) return;
+    const keywords = el.genPositiveInput.value.trim();
+    const negativeKeywords = el.genNegativeInput.value.trim();
+    const imagePaths = firstReferenceImagePathsForAi();
+    if (!api || !api.aiGeneratePrompt) {
+      const msg = 'AI 生成接口不可用';
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    const s = gen.ai;
+    if (!s || !s.configured) {
+      const msg = '请先在 设置 → 供应商 中添加供应商并保存 API Key';
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    gen.optimizing = true;
+    updateButtons();
+    updateAiControls();
+    const providerName = (aiActiveProvider(s) && aiActiveProvider(s).name) || s.name || 'AI';
+    setStatus(
+      imagePaths.length > 0
+        ? `正在用 ${providerName} 分析参考图并生成提示词…`
+        : `正在用 ${providerName} 生成提示词…`
+    );
+    try {
+      const workflowContext = await collectWorkflowContextForAi();
+      const res = await api.aiGeneratePrompt({
+        positivePrompt: keywords,
+        negativePrompt: negativeKeywords,
+        imagePaths,
+        workflowContext,
+      });
+      if (!res || !res.ok) throw new Error((res && res.error) || '生成提示词失败');
+      const outPositive = String(res.positive || '').trim();
+      const outNegative = String(res.negative || '').trim();
+      if (!outPositive) throw new Error('AI 没有返回提示词，请重试');
+      const before = currentPromptSnapshot();
+      el.genPositiveInput.value = outPositive;
+      if (negativeKeywords && outNegative) el.genNegativeInput.value = outNegative;
+      pushPromptHistory(before);
+      recordTokenUsage(res.usage);
+      const model = selectedAiModel();
+      const usedProvider = res.providerName || providerName;
+      const label = [usedProvider, model ? model.name || model.id : '', res.effort || s.effort]
+        .filter(Boolean)
+        .join(' · ');
+      const doneText = imagePaths.length > 0 ? '已根据参考图生成提示词' : '提示词已生成';
+      setStatus(doneText + (label ? `（${label}）` : ''), 'success');
+      toast(doneText);
+      updateAiMeta();
+      void refreshAiBalance();
+    } catch (err) {
+      const msg = errorText(err, '生成提示词失败');
+      setStatus('生成提示词失败：' + msg, 'error');
+      toast('生成提示词失败：' + msg, 'error');
+    } finally {
+      gen.optimizing = false;
+      updateButtons();
+      updateAiControls();
+    }
+  }
+
+  function openSuggestDialog() {
+    if (!gen.open || gen.optimizing || gen.suggesting) return;
+    if (!el.genPositiveInput || !el.genPositiveInput.value.trim()) {
+      const msg = '请先输入或生成提示词，再填写修改建议';
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    const s = gen.ai;
+    if (!s || !s.configured) {
+      const msg = '请先在 设置 → 供应商 中添加供应商并保存 API Key';
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    gen.suggestOpen = true;
+    if (el.genSuggestInput) el.genSuggestInput.value = '';
+    if (el.genSuggestStatus) el.genSuggestStatus.textContent = '';
+    if (el.genSuggestOverlay) openOverlay(el.genSuggestOverlay);
+    setTimeout(() => {
+      try {
+        if (el.genSuggestInput) el.genSuggestInput.focus();
+      } catch {
+        /* ignore */
+      }
+    }, 60);
+    updateButtons();
+  }
+
+  function closeSuggestDialog(force = false) {
+    if (gen.suggesting && !force) return;
+    gen.suggestOpen = false;
+    if (el.genSuggestOverlay) closeOverlay(el.genSuggestOverlay);
+    if (el.genSuggestStatus) el.genSuggestStatus.textContent = '';
+  }
+
+  async function confirmSuggestNow() {
+    if (gen.suggesting || gen.optimizing) return;
+    const positive = el.genPositiveInput.value.trim();
+    const negative = el.genNegativeInput.value.trim();
+    const suggestion = el.genSuggestInput ? el.genSuggestInput.value.trim() : '';
+    if (!positive) {
+      if (el.genSuggestStatus) el.genSuggestStatus.textContent = '请先输入或生成提示词';
+      return;
+    }
+    if (!suggestion) {
+      if (el.genSuggestStatus) el.genSuggestStatus.textContent = '请输入具体的修改建议';
+      try {
+        if (el.genSuggestInput) el.genSuggestInput.focus();
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    const s = gen.ai;
+    if (!s || !s.configured) {
+      const msg = '请先在 设置 → 供应商 中添加供应商并保存 API Key';
+      if (el.genSuggestStatus) el.genSuggestStatus.textContent = msg;
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    if (!api || !api.aiRevisePrompt) {
+      const msg = 'AI 修改建议接口不可用';
+      if (el.genSuggestStatus) el.genSuggestStatus.textContent = msg;
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    gen.suggesting = true;
+    gen.optimizing = true;
+    if (el.genSuggestStatus) el.genSuggestStatus.textContent = '正在按建议修改…';
+    updateButtons();
+    updateAiControls();
+    const providerName = (aiActiveProvider(s) && aiActiveProvider(s).name) || s.name || 'AI';
+    setStatus(`正在用 ${providerName} 按建议修改提示词…`);
+    try {
+      const res = await api.aiRevisePrompt({
+        positivePrompt: positive,
+        negativePrompt: negative,
+        suggestion,
+      });
+      if (!res || !res.ok) throw new Error((res && res.error) || '按建议修改提示词失败');
+      const outPositive = String(res.positive || '').trim();
+      const outNegative = String(res.negative || '').trim();
+      if (!outPositive) throw new Error('AI 没有返回修改后的提示词，请重试');
+      const before = currentPromptSnapshot();
+      el.genPositiveInput.value = outPositive;
+      el.genNegativeInput.value = outNegative;
+      pushPromptHistory(before);
+      recordTokenUsage(res.usage);
+      const model = selectedAiModel();
+      const label = [res.providerName || providerName, model ? model.name || model.id : '', res.effort || s.effort]
+        .filter(Boolean)
+        .join(' · ');
+      setStatus('已按建议修改提示词' + (label ? `（${label}）` : ''), 'success');
+      toast('已按建议修改提示词');
+      if (el.genSuggestStatus) el.genSuggestStatus.textContent = '';
+      gen.suggesting = false;
+      gen.optimizing = false;
+      closeSuggestDialog(true);
+      updateAiMeta();
+      void refreshAiBalance();
+    } catch (err) {
+      const msg = errorText(err, '按建议修改提示词失败');
+      if (el.genSuggestStatus) el.genSuggestStatus.textContent = msg;
+      setStatus('按建议修改提示词失败：' + msg, 'error');
+      toast('按建议修改提示词失败：' + msg, 'error');
+    } finally {
+      gen.suggesting = false;
+      gen.optimizing = false;
+      updateButtons();
+      updateAiControls();
+    }
+  }
+
+  async function stopWorkflowNow() {
+    if (isBusy() || gen.stopping) return;
+    if (!api || !api.comfyStop) {
+      const msg = '关闭 ComfyUI 接口不可用';
+      setStatus(msg, 'error');
+      toast(msg, 'error');
+      return;
+    }
+    gen.stopping = true;
+    updateButtons();
+    setInstanceText('正在关闭 ComfyUI…');
+    setStatus('正在关闭 ComfyUI 工作流…');
+    try {
+      const res = await api.comfyStop();
+      if (!res || !res.ok) throw new Error((res && res.error) || '关闭 ComfyUI 失败');
+      gen.stopping = false;
+      gen.connected = false;
+      gen.workflows = [];
+      fillWorkflows([], '', true);
+      updateWorkflowWarning();
+      const stopped = res.stopped !== false;
+      const label = gen.mode === 'builtin' ? '内置 ComfyUI' : '外部 ComfyUI';
+      setStatus(stopped ? `已关闭${label}，内存已释放` : `${label}当前未在运行`);
+      toast(stopped ? `已关闭${label}` : `${label}当前未在运行`);
+      await refreshStatus();
+      await ensureConnected(false, true, false);
+    } catch (err) {
+      const msg = errorText(err, '关闭 ComfyUI 失败');
+      setStatus('关闭 ComfyUI 失败：' + msg, 'error');
+      toast('关闭 ComfyUI 失败：' + msg, 'error');
+      await refreshStatus();
+    } finally {
+      gen.stopping = false;
+      updateButtons();
     }
   }
 
@@ -1139,23 +2488,42 @@
         : '连续生成';
     }
     el.genCancelBtn.hidden = !generating;
-    el.genReconnectBtn.disabled = generating || preparing || gen.continuous;
-    el.genReconnectBtn.dataset.connState = preparing
+    el.genReconnectBtn.disabled =
+      generating || preparing || gen.continuous || gen.stopping;
+    el.genReconnectBtn.dataset.connState = preparing || gen.stopping
       ? 'starting'
       : gen.connected
         ? 'on'
         : 'off';
+    if (el.genReconnectLabel) {
+      el.genReconnectLabel.textContent = preparing
+        ? '正在启动…'
+        : gen.stopping
+          ? '正在关闭…'
+          : gen.connected
+            ? '关闭工作流'
+            : '启动 / 连接';
+    }
     el.genReconnectBtn.title = preparing
       ? '正在启动 ComfyUI…'
-      : gen.connected
-        ? '已连接 ComfyUI，点击重新检测'
-        : gen.mode === 'builtin'
-          ? '启动内置 ComfyUI'
-          : '检测外部 ComfyUI';
+      : gen.stopping
+        ? '正在关闭 ComfyUI…'
+        : gen.connected
+          ? '关闭当前 ComfyUI 工作流以释放内存'
+          : gen.mode === 'builtin'
+            ? '启动内置 ComfyUI'
+            : '检测并连接外部 ComfyUI';
     el.genReloadWorkflowsBtn.disabled = generating || preparing || gen.continuous || !gen.connected;
     el.genWorkflowSelect.disabled = generating || preparing || gen.workflows.length === 0;
     el.genRatioSelect.disabled = generating || preparing;
     el.genSizeSelect.disabled = generating || preparing;
+    const refBusy = generating || preparing || gen.continuous;
+    syncRefAvailability();
+    if (el.genRefFileInput) el.genRefFileInput.disabled = refBusy;
+    for (let i = 0; i < 2; i += 1) {
+      if (el[`genRefPick${i}`]) el[`genRefPick${i}`].disabled = refBusy || !isRefSlotUsable(i);
+      if (el[`genRefRemove${i}`]) el[`genRefRemove${i}`].disabled = refBusy;
+    }
 
     const item = currentItem();
     el.genSaveGalleryBtn.textContent =
@@ -1183,7 +2551,16 @@
     el.genNewCaseBtn.disabled = gen.addingCase || gen.importingPrompt;
     el.genExistingCaseBtn.disabled = gen.addingCase || gen.importingPrompt;
     el.genChooserCancelBtn.disabled = gen.addingCase || gen.importingPrompt;
-    if (el.genImportPromptBtn) el.genImportPromptBtn.disabled = gen.addingCase || gen.importingPrompt;
+    if (el.genImportPromptBtn) {
+      el.genImportPromptBtn.disabled =
+        gen.addingCase || gen.importingPrompt || gen.optimizing || gen.suggesting;
+    }
+    if (el.genSuggestConfirmBtn) {
+      el.genSuggestConfirmBtn.disabled = gen.suggesting || gen.optimizing;
+    }
+    if (el.genSuggestCancelBtn) el.genSuggestCancelBtn.disabled = gen.suggesting;
+    if (el.genSuggestCloseBtn) el.genSuggestCloseBtn.disabled = gen.suggesting;
+    if (el.genSuggestInput) el.genSuggestInput.disabled = gen.suggesting;
     for (const card of el.genCaseRail.querySelectorAll('.gen-case-card')) {
       card.disabled = gen.addingCase || gen.importingPrompt;
     }
@@ -1244,15 +2621,30 @@
     setStatus('正在检测可用工作流…');
     const res = await api.comfyWorkflows({ includeSaved: true });
     if (!res || !res.ok) throw new Error((res && res.error) || '读取工作流失败');
-    gen.connected = true;
+    gen.connected = res.mode === 'builtin' ? gen.connected : true;
+    gen.mode = res.mode || gen.mode;
     gen.workflows = Array.isArray(res.workflows) ? res.workflows : [];
-    fillWorkflows(gen.workflows, res.defaultId, resetChoices || gen.workflows.length === 0);
-    fillRatios(res.ratios, res.defaultRatio, res.defaultSize, resetChoices);
+    fillWorkflows(
+      gen.workflows,
+      options.selectId || res.defaultId,
+      resetChoices || gen.workflows.length === 0
+    );
+    if (options.selectId && gen.workflows.some((w) => w.id === options.selectId)) {
+      el.genWorkflowSelect.value = options.selectId;
+      gen.lastWorkflowId = options.selectId;
+    }
+    if (gen.ratiosFilled) {
+      fillRatios(res.ratios, res.defaultRatio, res.defaultSize, false);
+    } else if (Array.isArray(res.ratios) && res.ratios.length) {
+      gen.ratios = res.ratios;
+    }
     updateWorkflowWarning();
-    if (el.genWorkflowRow) el.genWorkflowRow.hidden = res.mode === 'builtin';
+    if (el.genWorkflowRow) el.genWorkflowRow.hidden = false;
     if (gen.lora.open) void loadLoraState();
     if (res.mode === 'builtin') {
-      setInstanceText('已连接内置 ComfyUI · 使用内置工作流');
+      if (gen.connected) {
+        setInstanceText('已连接内置 ComfyUI · 使用内置工作流');
+      }
     } else if (res.instance) {
       setInstanceText(
         `已连接外部 ComfyUI · ${res.instance.baseURL || ''}`
@@ -1262,7 +2654,7 @@
     setStatus(
       gen.workflows.length
         ? res.mode === 'builtin'
-          ? '已就绪：使用内置工作流'
+          ? `已就绪：共 ${gen.workflows.length} 个工作流`
           : `已检测到 ${gen.workflows.length} 个可用工作流`
         : '当前外部 ComfyUI 的工作流文件夹里没有可用工作流'
     );
@@ -1272,7 +2664,24 @@
   async function ensureConnected(auto, forceReload, allowLaunch = true) {
     if (isBusy()) return;
     const info = await refreshStatus();
+    if (info.mode === 'builtin' && (forceReload || gen.workflows.length === 0)) {
+      try {
+        await loadWorkflows({ resetChoices: gen.workflows.length === 0 });
+      } catch (err) {
+        const msg = errorText(err, '读取工作流失败');
+        updateButtons();
+        if (!auto || forceReload) toast(msg, 'error');
+        if (info.healthy) {
+          setStatus(msg, 'error');
+          return;
+        }
+      }
+    }
     if (info.healthy) {
+      if (info.mode === 'builtin') {
+        updateButtons();
+        return;
+      }
       if (gen.workflows.length && !forceReload) {
         setStatus('');
         updateButtons();
@@ -1601,9 +3010,24 @@
       setStatus('ComfyUI 尚未连接，请先点击“启动 / 连接”', 'error');
       return false;
     }
-    if (!el.genWorkflowSelect.value) {
+    if (!el.genWorkflowSelect.value || el.genWorkflowSelect.value === NEW_WORKFLOW_VALUE) {
       setStatus('请先选择工作流', 'error');
       return false;
+    }
+    const wf = currentWorkflow();
+    if (wf && !wf.error) {
+      const limit = refImageLimit();
+      if (limit > 0 && gen.refMode === 0) {
+        setStatus('当前工作流包含图片输入节点，请选择“开”或“编辑”并导入参考图', 'error');
+        return false;
+      }
+      if (limit > 0 && gen.refMode > 0) {
+        const paths = referenceImagePathsForGenerate();
+        if (paths.length === 0) {
+          setStatus('请先导入第 1 张参考图', 'error');
+          return false;
+        }
+      }
     }
     return true;
   }
@@ -1626,6 +3050,7 @@
         negativePrompt: el.genNegativeInput.value,
         ratioId: el.genRatioSelect.value,
         sizeKey: el.genSizeSelect.value,
+        images: referenceImagePathsForGenerate(),
       });
       if (!res || !res.ok) throw new Error((res && res.error) || '生成失败');
       const result = res.result;
@@ -2081,10 +3506,8 @@
       return;
     }
     gen.open = true;
+    startResourcePolling();
     openOverlay(el.genOverlay);
-    if (!isBusy()) {
-      fillRatios(gen.ratios, gen.defaultRatio, gen.defaultSize, true);
-    }
     closeCaseChooser();
     closeThumbMenu();
     if (!gen.resultsLoaded && !gen.resultsLoading && !gen.generating && !gen.continuous) {
@@ -2121,6 +3544,10 @@
     }
     closeThumbMenu();
     closeModelMenu();
+    if (gen.suggestOpen) closeSuggestDialog(true);
+    closeWorkflowAlert();
+    closeWorkflowNameDialog(false);
+    if (referencePickerOpen()) closeRefPicker(true);
     gen.lora.open = false;
     gen.lora.listOpen = false;
     gen.lora.loadSeq += 1;
@@ -2128,6 +3555,7 @@
     renderLoraUI();
     closeOverlay(el.genOverlay);
     gen.open = false;
+    stopResourcePolling();
     closeCaseChooser();
     updateButtons();
   }
@@ -2171,7 +3599,12 @@
       });
     }
     el.genReconnectBtn.addEventListener('click', () => {
-      void ensureConnected(false, true);
+      if (gen.stopping || gen.preparing || gen.generating || gen.continuous) return;
+      if (gen.connected) {
+        void stopWorkflowNow();
+      } else {
+        void ensureConnected(false, true);
+      }
     });
     if (el.genModelBtn) {
       el.genModelBtn.addEventListener('click', (e) => {
@@ -2185,8 +3618,8 @@
     if (el.genEffortBar) {
       let dragging = false;
       let dragPointerId = null;
-      let dragChanged = false;
-      let dragEffort = '';
+      let dragMoved = false;
+      let dragStartX = 0;
       let downButton = null;
       let suppressClick = false;
       let suppressTimer = null;
@@ -2196,6 +3629,7 @@
         let best = null;
         let bestDist = Infinity;
         for (const btn of effortButtons()) {
+          if (btn.disabled) continue;
           const rect = btn.getBoundingClientRect();
           const dist = Math.abs(clientX - (rect.left + rect.width / 2));
           if (dist < bestDist) {
@@ -2209,7 +3643,18 @@
         for (const btn of effortButtons()) {
           btn.setAttribute('aria-checked', btn.dataset.effort === effort ? 'true' : 'false');
         }
-        positionEffortIndicator(effort);
+      };
+      const paintDragAt = (clientX, btn) => {
+        if (!btn || !el.genEffortIndicator) return;
+        const barRect = el.genEffortBar.getBoundingClientRect();
+        const btnRect = btn.getBoundingClientRect();
+        if (!btnRect.width) return;
+        const left = Math.max(
+          0,
+          Math.min(barRect.width - btnRect.width, clientX - barRect.left - btnRect.width / 2)
+        );
+        el.genEffortIndicator.style.width = `${btnRect.width}px`;
+        el.genEffortIndicator.style.transform = `translateX(${left}px)`;
       };
       el.genEffortBar.addEventListener('click', (e) => {
         if (suppressClick) {
@@ -2222,12 +3667,17 @@
         void changeAiEffort(btn.dataset.effort);
       });
       el.genEffortBar.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0 || gen.optimizing) return;
+        if (e.button !== 0 || gen.optimizing || gen.suggesting) return;
         downButton = e.target.closest && e.target.closest('button[data-effort]');
+        if (!downButton || downButton.disabled) {
+          downButton = null;
+          return;
+        }
         dragging = true;
         dragPointerId = e.pointerId;
-        dragChanged = false;
-        dragEffort = (gen.ai && gen.ai.effort) || 'High';
+        dragMoved = false;
+        dragStartX = e.clientX;
+        el.genEffortBar.classList.add('is-dragging');
         try {
           el.genEffortBar.setPointerCapture(e.pointerId);
         } catch {
@@ -2235,14 +3685,13 @@
         }
       });
       el.genEffortBar.addEventListener('pointermove', (e) => {
-        if (!dragging || e.pointerId !== dragPointerId || gen.optimizing) return;
+        if (!dragging || e.pointerId !== dragPointerId || gen.optimizing || gen.suggesting) return;
+        if (!dragMoved && Math.abs(e.clientX - dragStartX) < 4) return;
+        dragMoved = true;
         const btn = effortButtonAt(e.clientX);
-        if (!btn || btn.dataset.effort === dragEffort) return;
-        if (btn.disabled) return;
-        dragEffort = btn.dataset.effort;
-        dragChanged = true;
-        paintEffort(dragEffort);
-        void changeAiEffort(dragEffort);
+        if (!btn) return;
+        paintEffort(btn.dataset.effort);
+        paintDragAt(e.clientX, btn);
       });
       const endDrag = (e, allowTap) => {
         if (!dragging || e.pointerId !== dragPointerId) return;
@@ -2250,6 +3699,9 @@
         dragPointerId = null;
         const tapButton = downButton;
         downButton = null;
+        const moved = dragMoved;
+        dragMoved = false;
+        el.genEffortBar.classList.remove('is-dragging');
         try {
           if (el.genEffortBar.hasPointerCapture(e.pointerId)) {
             el.genEffortBar.releasePointerCapture(e.pointerId);
@@ -2257,16 +3709,25 @@
         } catch {
           /* ignore */
         }
-        if (dragChanged || (allowTap && tapButton && !tapButton.disabled)) {
-          if (!dragChanged && allowTap && tapButton && !tapButton.disabled) {
-            void changeAiEffort(tapButton.dataset.effort);
+        if (!allowTap) {
+          updateAiControls();
+          return;
+        }
+        const target = moved ? effortButtonAt(e.clientX) : tapButton;
+        suppressClick = true;
+        if (suppressTimer) clearTimeout(suppressTimer);
+        suppressTimer = setTimeout(() => {
+          suppressClick = false;
+        }, 0);
+        if (target && !target.disabled) {
+          const current = (gen.ai && gen.ai.effort) || '';
+          if (target.dataset.effort === current) {
+            updateAiControls();
+          } else {
+            void changeAiEffort(target.dataset.effort);
           }
-          dragChanged = false;
-          suppressClick = true;
-          if (suppressTimer) clearTimeout(suppressTimer);
-          suppressTimer = setTimeout(() => {
-            suppressClick = false;
-          }, 0);
+        } else {
+          updateAiControls();
         }
       };
       el.genEffortBar.addEventListener('pointerup', (e) => endDrag(e, true));
@@ -2277,6 +3738,47 @@
         void optimizePromptNow();
       });
     }
+    if (el.genGeneratePromptBtn) {
+      el.genGeneratePromptBtn.addEventListener('click', () => {
+        void generatePromptNow();
+      });
+    }
+    if (el.genSuggestBtn) {
+      el.genSuggestBtn.addEventListener('click', openSuggestDialog);
+    }
+    if (el.genPromptUndoBtn) {
+      el.genPromptUndoBtn.addEventListener('click', undoPromptChange);
+    }
+    for (const input of [el.genPositiveInput, el.genNegativeInput]) {
+      if (!input) continue;
+      input.addEventListener('focus', beginPromptEdit);
+      input.addEventListener('blur', commitPromptEdit);
+      input.addEventListener('input', updatePromptUndoButton);
+    }
+    if (el.genSuggestCloseBtn) {
+      el.genSuggestCloseBtn.addEventListener('click', () => closeSuggestDialog());
+    }
+    if (el.genSuggestCancelBtn) {
+      el.genSuggestCancelBtn.addEventListener('click', () => closeSuggestDialog());
+    }
+    if (el.genSuggestConfirmBtn) {
+      el.genSuggestConfirmBtn.addEventListener('click', () => {
+        void confirmSuggestNow();
+      });
+    }
+    if (el.genSuggestOverlay) {
+      el.genSuggestOverlay.addEventListener('mousedown', (e) => {
+        if (e.target === el.genSuggestOverlay) closeSuggestDialog();
+      });
+    }
+    if (el.genSuggestInput) {
+      el.genSuggestInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          void confirmSuggestNow();
+        }
+      });
+    }
     el.genReloadWorkflowsBtn.addEventListener('click', () => {
       void reloadWorkflowsNow();
     });
@@ -2284,15 +3786,164 @@
       el.genImportPromptBtn.addEventListener('click', () => openCasePicker('import'));
     }
     el.genRatioSelect.addEventListener('change', () => {
-      fillSizes(el.genRatioSelect.value, null);
+      fillSizes(el.genRatioSelect.value, null, el.genSizeSelect.value);
     });
-    el.genWorkflowSelect.addEventListener('change', () => {
-      updateWorkflowWarning();
-      if (gen.lora.open) {
-        gen.lora.listOpen = false;
-        void loadLoraState();
+    el.genWorkflowSelect.addEventListener('change', handleWorkflowSelectChange);
+    if (el.genWorkflowNameConfirm) {
+      el.genWorkflowNameConfirm.addEventListener('click', () => {
+        void submitWorkflowNameDialog();
+      });
+    }
+    if (el.genWorkflowNameCancel) {
+      el.genWorkflowNameCancel.addEventListener('click', () => closeWorkflowNameDialog(true));
+    }
+    if (el.genWorkflowNameOverlay) {
+      el.genWorkflowNameOverlay.addEventListener('mousedown', (e) => {
+        if (e.target === el.genWorkflowNameOverlay) closeWorkflowNameDialog(true);
+      });
+    }
+    if (el.genWorkflowNameInput) {
+      el.genWorkflowNameInput.addEventListener('input', () => showWorkflowNameError(''));
+      el.genWorkflowNameInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          void submitWorkflowNameDialog();
+        }
+      });
+    }
+    if (el.genWorkflowAlertOk) {
+      el.genWorkflowAlertOk.addEventListener('click', closeWorkflowAlert);
+    }
+    if (el.genWorkflowAlertOverlay) {
+      el.genWorkflowAlertOverlay.addEventListener('mousedown', (e) => {
+        if (e.target === el.genWorkflowAlertOverlay) closeWorkflowAlert();
+      });
+    }
+    if (el.genRefSegment) {
+      el.genRefSegment.addEventListener('click', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('button[data-ref-count]') : null;
+        if (!btn || btn.disabled) return;
+        setRefMode(btn.dataset.refCount);
+      });
+    }
+    const pickRefSlot = (index) => {
+      if (gen.generating || gen.preparing || gen.continuous) return;
+      if (!isRefSlotUsable(index)) return;
+      if (el.genRefPickerOverlay) {
+        void openRefPicker(index);
+        return;
       }
-    });
+      if (!el.genRefFileInput) return;
+      el.genRefFileInput.dataset.slot = String(index);
+      el.genRefFileInput.value = '';
+      el.genRefFileInput.click();
+    };
+    const dragHasImage = (e) => {
+      const dt = e.dataTransfer;
+      if (!dt) return false;
+      if (dt.files && dt.files.length) return Array.from(dt.files).some(isImageFile);
+      return Array.from(dt.types || []).includes('Files');
+    };
+    for (let i = 0; i < 2; i += 1) {
+      const pick = el[`genRefPick${i}`];
+      const remove = el[`genRefRemove${i}`];
+      if (pick) pick.addEventListener('click', () => pickRefSlot(i));
+      if (remove) {
+        remove.addEventListener('click', (e) => {
+          e.stopPropagation();
+          clearRefImage(i);
+        });
+      }
+      const slot = el.genRefSlots && el.genRefSlots.querySelector(`.gen-ref-slot[data-slot="${i}"]`);
+      if (!slot) continue;
+      slot.addEventListener('dragenter', (e) => {
+        if (!dragHasImage(e) || !isRefSlotUsable(i)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (el.genOverlay) el.genOverlay.classList.remove('is-drop-target');
+        slot.classList.add('is-dragover');
+      });
+      slot.addEventListener('dragover', (e) => {
+        if (!dragHasImage(e) || !isRefSlotUsable(i)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        slot.classList.add('is-dragover');
+      });
+      slot.addEventListener('dragleave', (e) => {
+        if (!slot.contains(e.relatedTarget)) slot.classList.remove('is-dragover');
+      });
+      slot.addEventListener('drop', (e) => {
+        const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+        const file = files.find(isImageFile);
+        if (!file || !isRefSlotUsable(i)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        slot.classList.remove('is-dragover');
+        if (el.genOverlay) el.genOverlay.classList.remove('is-drop-target');
+        if (gen.generating || gen.preparing || gen.continuous) return;
+        setRefImage(i, file);
+      });
+    }
+    if (el.genRefFileInput) {
+      el.genRefFileInput.addEventListener('change', () => {
+        const file = el.genRefFileInput.files && el.genRefFileInput.files[0];
+        const slot = Number(el.genRefFileInput.dataset.slot);
+        const index = slot === 1 ? 1 : 0;
+        if (file) setRefImage(index, file);
+        el.genRefFileInput.value = '';
+      });
+    }
+    if (el.genRefPickerOverlay) {
+      el.genRefPickerOverlay.addEventListener('mousedown', (e) => {
+        if (e.target === el.genRefPickerOverlay) closeRefPicker(true);
+      });
+      if (el.genRefPickerCloseBtn) {
+        el.genRefPickerCloseBtn.addEventListener('click', () => closeRefPicker(true));
+      }
+      if (el.genRefPickerCancelBtn) {
+        el.genRefPickerCancelBtn.addEventListener('click', () => closeRefPicker(true));
+      }
+      if (el.genRefPickerConfirmBtn) {
+        el.genRefPickerConfirmBtn.addEventListener('click', confirmRefPicker);
+      }
+      if (el.genRefPickerOtherBtn) {
+        el.genRefPickerOtherBtn.addEventListener('click', pickRefOtherFolder);
+      }
+      if (el.genRefPickerFolderBtn) {
+        el.genRefPickerFolderBtn.addEventListener('click', () => {
+          void openReferenceFolder();
+        });
+      }
+    }
+    if (api && typeof api.onReferenceChanged === 'function') {
+      api.onReferenceChanged(handleReferenceFolderChanged);
+    }
+    if (el.genOverlay) {
+      const dragHasFiles = (e) =>
+        !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+      el.genOverlay.addEventListener('dragenter', (e) => {
+        if (!gen.open || gen.mode !== 'builtin' || !dragHasFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        el.genOverlay.classList.add('is-drop-target');
+      });
+      el.genOverlay.addEventListener('dragover', (e) => {
+        if (!gen.open || gen.mode !== 'builtin' || !dragHasFiles(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        el.genOverlay.classList.add('is-drop-target');
+      });
+      el.genOverlay.addEventListener('dragleave', (e) => {
+        if (!el.genOverlay.contains(e.relatedTarget)) {
+          el.genOverlay.classList.remove('is-drop-target');
+        }
+      });
+      el.genOverlay.addEventListener('drop', (e) => {
+        void handleWorkflowDrop(e);
+      });
+    }
     if (el.genLoraToggle) {
       el.genLoraToggle.addEventListener('click', toggleLoraPanel);
     }
@@ -2467,6 +4118,36 @@
       'keydown',
       (e) => {
         if (e.key !== 'Escape') return;
+        if (
+          el.genWorkflowAlertOverlay &&
+          el.genWorkflowAlertOverlay.classList.contains('open')
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeWorkflowAlert();
+          return;
+        }
+        if (
+          el.genWorkflowNameOverlay &&
+          el.genWorkflowNameOverlay.classList.contains('open')
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeWorkflowNameDialog(true);
+          return;
+        }
+        if (referencePickerOpen()) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeRefPicker(true);
+          return;
+        }
+        if (gen.suggestOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeSuggestDialog();
+          return;
+        }
         const lightbox = $('lightbox');
         if (lightbox && lightbox.classList.contains('open')) return;
         if (gen.modelMenuOpen) {
@@ -2497,6 +4178,7 @@
 
   bindEvents();
   bindResultsCleared();
+  renderRefUI();
   updateButtons();
   renderLoraUI();
   if (el.genExternalToggleBtn) el.genExternalToggleBtn.hidden = EDITION !== 'full';
@@ -2505,13 +4187,20 @@
       .settingsGet()
       .then((res) => {
         const settings = res && res.settings;
-        if (!settings) return;
-        if (settings.defaultRatio) gen.defaultRatio = settings.defaultRatio;
-        if (settings.defaultSize) gen.defaultSize = settings.defaultSize;
+        if (settings) {
+          if (settings.defaultRatio) gen.defaultRatio = settings.defaultRatio;
+          if (settings.defaultSize) gen.defaultSize = settings.defaultSize;
+        }
         if (!gen.ratiosFilled) {
           fillRatios(gen.ratios, gen.defaultRatio, gen.defaultSize, true);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!gen.ratiosFilled) {
+          fillRatios(gen.ratios, gen.defaultRatio, gen.defaultSize, true);
+        }
+      });
+  } else {
+    fillRatios(gen.ratios, gen.defaultRatio, gen.defaultSize, true);
   }
 })();
